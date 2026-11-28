@@ -91,7 +91,7 @@ index 00000000..415c921a
 +	};
 +};
 diff --git a/board/airoha/an7581/an7581_rfb.c b/board/airoha/an7581/an7581_rfb.c
-index 280f0798..d936278f 100644
+index 280f0798..a01d6ae1 100644
 --- a/board/airoha/an7581/an7581_rfb.c
 +++ b/board/airoha/an7581/an7581_rfb.c
 @@ -76,7 +76,9 @@ static bool xr1710g_is_compatible(void)
@@ -105,58 +105,80 @@ index 280f0798..d936278f 100644
  }
  
  static void xr1710g_clrsetbits_le32(uintptr_t addr, u32 clear, u32 set)
-@@ -617,6 +619,50 @@ static void xr1710g_fixup_fdt_macs(void *blob)
+@@ -617,6 +619,72 @@ static void xr1710g_fixup_fdt_macs(void *blob)
  	}
  }
  
 +/*
 + * Align the kernel DTB's UBI partitions with the U-Boot MTD partition table.
 + * The recovery page rebuilds UBI using mtd->size; if the uploaded FIT image
-+ * carries a DTB with a different "ubi" size, the kernel refuses to attach the
-+ * volume table ("not enough PEBs") and hangs waiting for /dev/fit0. Writing
-+ * source-level constants here makes every board and every reflash self
-+ * consistent, independent of the DTB the firmware shipped with. Boards whose
-+ * DTB has no such partitions (native vendor layout) are left untouched.
++ * carries a DTB with a smaller "ubi" partition, the kernel refuses to attach
++ * the volume table ("not enough PEBs") and hangs waiting for /dev/fit0.
++ *
++ * Sizes are read from the LIVE MTD device at boot, not hard-coded: a released
++ * U-Boot has to work on boards whose UBI was created for 1.0/1.5/2.0 layouts
++ * and with firmwares shipping their own (possibly different) DTB. Boards
++ * without such partitions (native vendor DTB) are left untouched.
 + */
 +static void xr1710g_fixup_fdt_ubi_parts(void *blob)
 +{
-+	static const struct {
-+		const char *label;
-+		u32 addr;
-+		u32 size;
-+	} parts[] = {
-+		{ "ubi",          0x00700000, 0x1b700000 },
-+		{ "reserved_bmt", 0x1be00000, 0x00420000 },
-+	};
++	static const char *const labels[] = { "ubi", "reserved_bmt" };
++	struct mtd_info *mtd;
++	const u32 ubi_ofs = 0x00700000;
++	const u32 flash_end = 0x20000000;
++	u32 addr[2], size[2];
 +	u32 reg[2];
 +	int i, off;
 +
 +	if (!xr1710g_is_compatible())
 +		return;
 +
-+	for (i = 0; i < ARRAY_SIZE(parts); i++) {
++	mtd_probe_devices();
++	mtd = get_mtd_device_nm("ubi");
++	if (IS_ERR_OR_NULL(mtd))
++		return;		/* no UBI partition: leave the DTB alone */
++
++	size[0] = (u32)mtd->size;
++	addr[0] = ubi_ofs;
++	addr[1] = ubi_ofs + size[0];
++	size[1] = (addr[1] < flash_end) ? (flash_end - addr[1]) : 0;
++	put_mtd_device(mtd);
++
++	for (i = 0; i < ARRAY_SIZE(labels); i++) {
++		int reg_len;
++
++		if (!size[i])
++			continue;
 +		off = fdt_node_offset_by_prop_value(blob, -1, "label",
-+						    parts[i].label,
-+						    strlen(parts[i].label) + 1);
++						    labels[i],
++						    strlen(labels[i]) + 1);
 +		if (off < 0)
 +			continue;
 +
-+		reg[0] = cpu_to_fdt32(parts[i].addr);
-+		reg[1] = cpu_to_fdt32(parts[i].size);
++		/*
++		 * Only rewrite a 2-cell <addr,size> reg. A firmware DTB using
++		 * #address-cells=<2> has a 4-cell reg; overwriting it with two
++		 * cells would corrupt the tree, so leave such boards alone.
++		 */
++		if (!fdt_getprop(blob, off, "reg", &reg_len) ||
++		    reg_len != (int)sizeof(reg))
++			continue;
++
++		reg[0] = cpu_to_fdt32(addr[i]);
++		reg[1] = cpu_to_fdt32(size[i]);
 +		if (fdt_setprop(blob, off, "reg", reg, sizeof(reg)))
 +			printf("XR1710G: failed to align FDT partition '%s'\n",
-+			       parts[i].label);
++			       labels[i]);
 +		else
 +			printf("XR1710G: aligned FDT partition '%s' to "
-+			       "0x%08x/0x%08x\n", parts[i].label,
-+			       parts[i].addr, parts[i].size);
++			       "0x%08x/0x%08x\n", labels[i], addr[i], size[i]);
 +	}
 +}
 +
  int board_init(void)
  {
  	/* address of boot parameters */
-@@ -697,6 +743,7 @@ int ft_board_setup(void *blob, struct bd_info *bd)
+@@ -697,6 +765,7 @@ int ft_board_setup(void *blob, struct bd_info *bd)
  		return 0;
  
  	xr1710g_fixup_fdt_macs(blob);
@@ -562,10 +584,10 @@ index d9aedca1..f62dd31c 100644
  	}
 diff --git a/dts/upstream/src/arm64/airoha/w1701k.dts b/dts/upstream/src/arm64/airoha/w1701k.dts
 new file mode 100644
-index 00000000..28857ddf
+index 00000000..18cfd594
 --- /dev/null
 +++ b/dts/upstream/src/arm64/airoha/w1701k.dts
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,226 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +/dts-v1/;
 +
@@ -695,16 +717,18 @@ index 00000000..28857ddf
 +		};
 +
 +		/*
-+		 * UBI 2.0 layout: 0x700000..0x1be00000 (439 MiB / 3512 PEB).
-+		 * This MUST match the recovery page's "UBI 2.0" layout AND the
-+		 * OpenWrt FIT kernel DTB, otherwise the recovery page rebuilds
-+		 * UBI against mtd->size (503 MiB / 4024 PEB) and the kernel
-+		 * refuses to attach the volume table ("not enough PEBs"),
-+		 * leaving the box stuck at "Waiting for root device /dev/fit0".
++		 * Maximum UBI view: 0x700000..0x1fe00000 (503 MiB / 4024 PEB).
++		 * Keep this large enough to attach ANY volume table already on
++		 * a board (UBI 1.0/1.5/2.0) so a released U-Boot never breaks
++		 * the system a different machine is currently running.
++		 * The recovery page rebuilds UBI using mtd->size and
++		 * ft_board_setup() aligns the kernel DTB to this same live size
++		 * at boot, so U-Boot / UBI / kernel always agree regardless of
++		 * which DTB the uploaded firmware shipped with.
 +		 */
 +		partition@700000 {
 +			label = "ubi";
-+			reg = <0x00700000 0x1b700000>;
++			reg = <0x00700000 0x1f700000>;
 +			compatible = "linux,ubi";
 +
 +			volumes {
@@ -738,10 +762,10 @@ index 00000000..28857ddf
 +			};
 +		};
 +
-+		/* reserved for bad block table (UBI 2.0 keeps 66 MiB here) */
-+		reserved_bmt@1be00000 {
++		/* reserved for bad block table */
++		reserved_bmt@1fe00000 {
 +			label = "reserved_bmt";
-+			reg = <0x1be00000 0x00420000>;
++			reg = <0x1fe00000 0x00200000>;
 +			read-only;
 +		};
 +	};
@@ -5783,7 +5807,7 @@ index 9dd647e4..aa2a823a 100644
      scope:'Write the 1 MiB chainloader slot',
      preserve:'All UBI firmware volumes and configuration data',
 diff --git a/net/lwip/httpd_recovery.c b/net/lwip/httpd_recovery.c
-index 23cd41e8..bcd3ba76 100644
+index 23cd41e8..caf91725 100644
 --- a/net/lwip/httpd_recovery.c
 +++ b/net/lwip/httpd_recovery.c
 @@ -207,12 +207,23 @@ static enum upload_target current_target = TARGET_FIRMWARE;
@@ -5813,21 +5837,24 @@ index 23cd41e8..bcd3ba76 100644
  };
  
  static const struct recovery_ubi_layout *current_ubi_layout =
-@@ -1667,6 +1678,28 @@ static int recovery_force_ubi_rebuild(struct recovery_target *target)
+@@ -1667,6 +1678,31 @@ static int recovery_force_ubi_rebuild(struct recovery_target *target)
  	if (IS_ERR_OR_NULL(mtd))
  		return IS_ERR(mtd) ? PTR_ERR(mtd) : -ENODEV;
  
 +	/*
-+	 * Hard check: rebuilding UBI against a partition that does not match
-+	 * the selected layout produces a volume table the kernel cannot
-+	 * attach. Refuse instead of silently writing an unbootable image.
-+	 * This keeps every board/flash state reproducible: the check depends
-+	 * only on source-level constants, never on the current volume table.
++	 * Generic guard: the selected layout must fit inside the live MTD
++	 * partition. Do NOT require equality with a machine-specific size -
++	 * a released U-Boot ships one DTS (the maximum UBI view) while boards
++	 * may already carry 1.0/1.5/2.0 volume tables. ft_board_setup() aligns
++	 * the kernel DTB to mtd->size at boot, so any partition size stays
++	 * self-consistent. Only refuse when the partition is genuinely too
++	 * small for the chosen layout.
 +	 */
 +	if (current_ubi_layout &&
-+	    (unsigned long long)mtd->size != current_ubi_layout->size) {
-+		printf("httpd: UBI layout %s expects %llu bytes but MTD '%s' "
-+		       "is %llu bytes - refusing to rebuild (DTB mismatch)\n",
++	    (unsigned long long)mtd->size < current_ubi_layout->size) {
++		printf("httpd: UBI layout %s needs %llu bytes but MTD '%s' "
++		       "is only %llu bytes - refusing to rebuild "
++		       "(partition too small)\n",
 +		       current_ubi_layout->version, current_ubi_layout->size,
 +		       target->ubi_part, (unsigned long long)mtd->size);
 +		put_mtd_device(mtd);
@@ -5842,7 +5869,7 @@ index 23cd41e8..bcd3ba76 100644
  	target->mtd = mtd;
  	target->cur_size = 0;
  	target->limit = mtd->size;
-@@ -2231,12 +2264,21 @@ static int recovery_ensure_preserved_ubi_volumes(struct recovery_target *target)
+@@ -2231,12 +2267,21 @@ static int recovery_ensure_preserved_ubi_volumes(struct recovery_target *target)
  	if (ret)
  		return ret;
  
@@ -5865,7 +5892,7 @@ index 23cd41e8..bcd3ba76 100644
  		ret = recovery_ensure_ubi_volume_named("factory",
  						       RECOVERY_FACTORY_SIZE,
  						       UBI_STATIC_VOLUME);
-@@ -3031,8 +3073,20 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
+@@ -3031,8 +3076,20 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
  		prog_done = prog_erase_total + image_size;
  		recovery_release_target(&target);
  		prog_phase = 3;
