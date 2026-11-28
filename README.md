@@ -1,7 +1,7 @@
 # 将 YYH2913 http-uboot 移植到 Gemtek W1701K
 
 > 本仓库是 [`YYH2913/http-uboot`](https://github.com/YYH2913/http-uboot)（XR1710G）的 **W1701K 移植版**，
-> 只维护本仓库，不向上游提交。当前稳定版：**v5**，见
+> 当前稳定版：**261129**，见
 > [release `w1701k_261129`](https://github.com/tenderness030/http-uboot-w1701k/releases/tag/w1701k_261129)。
 
 ## 目标
