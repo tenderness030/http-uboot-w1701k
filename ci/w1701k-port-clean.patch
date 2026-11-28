@@ -91,7 +91,7 @@ index 00000000..415c921a
 +	};
 +};
 diff --git a/board/airoha/an7581/an7581_rfb.c b/board/airoha/an7581/an7581_rfb.c
-index 280f0798..012aaa90 100644
+index 280f0798..d936278f 100644
 --- a/board/airoha/an7581/an7581_rfb.c
 +++ b/board/airoha/an7581/an7581_rfb.c
 @@ -76,7 +76,9 @@ static bool xr1710g_is_compatible(void)
@@ -105,6 +105,65 @@ index 280f0798..012aaa90 100644
  }
  
  static void xr1710g_clrsetbits_le32(uintptr_t addr, u32 clear, u32 set)
+@@ -617,6 +619,50 @@ static void xr1710g_fixup_fdt_macs(void *blob)
+ 	}
+ }
+ 
++/*
++ * Align the kernel DTB's UBI partitions with the U-Boot MTD partition table.
++ * The recovery page rebuilds UBI using mtd->size; if the uploaded FIT image
++ * carries a DTB with a different "ubi" size, the kernel refuses to attach the
++ * volume table ("not enough PEBs") and hangs waiting for /dev/fit0. Writing
++ * source-level constants here makes every board and every reflash self
++ * consistent, independent of the DTB the firmware shipped with. Boards whose
++ * DTB has no such partitions (native vendor layout) are left untouched.
++ */
++static void xr1710g_fixup_fdt_ubi_parts(void *blob)
++{
++	static const struct {
++		const char *label;
++		u32 addr;
++		u32 size;
++	} parts[] = {
++		{ "ubi",          0x00700000, 0x1b700000 },
++		{ "reserved_bmt", 0x1be00000, 0x00420000 },
++	};
++	u32 reg[2];
++	int i, off;
++
++	if (!xr1710g_is_compatible())
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(parts); i++) {
++		off = fdt_node_offset_by_prop_value(blob, -1, "label",
++						    parts[i].label,
++						    strlen(parts[i].label) + 1);
++		if (off < 0)
++			continue;
++
++		reg[0] = cpu_to_fdt32(parts[i].addr);
++		reg[1] = cpu_to_fdt32(parts[i].size);
++		if (fdt_setprop(blob, off, "reg", reg, sizeof(reg)))
++			printf("XR1710G: failed to align FDT partition '%s'\n",
++			       parts[i].label);
++		else
++			printf("XR1710G: aligned FDT partition '%s' to "
++			       "0x%08x/0x%08x\n", parts[i].label,
++			       parts[i].addr, parts[i].size);
++	}
++}
++
+ int board_init(void)
+ {
+ 	/* address of boot parameters */
+@@ -697,6 +743,7 @@ int ft_board_setup(void *blob, struct bd_info *bd)
+ 		return 0;
+ 
+ 	xr1710g_fixup_fdt_macs(blob);
++	xr1710g_fixup_fdt_ubi_parts(blob);
+ 
+ 	return 0;
+ }
 diff --git a/board/airoha/an7581/w1701k.env b/board/airoha/an7581/w1701k.env
 new file mode 100644
 index 00000000..96079ce4
@@ -503,10 +562,10 @@ index d9aedca1..f62dd31c 100644
  	}
 diff --git a/dts/upstream/src/arm64/airoha/w1701k.dts b/dts/upstream/src/arm64/airoha/w1701k.dts
 new file mode 100644
-index 00000000..eff30d57
+index 00000000..28857ddf
 --- /dev/null
 +++ b/dts/upstream/src/arm64/airoha/w1701k.dts
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,224 @@
 +// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +/dts-v1/;
 +
@@ -635,9 +694,17 @@ index 00000000..eff30d57
 +			read-only;
 +		};
 +
++		/*
++		 * UBI 2.0 layout: 0x700000..0x1be00000 (439 MiB / 3512 PEB).
++		 * This MUST match the recovery page's "UBI 2.0" layout AND the
++		 * OpenWrt FIT kernel DTB, otherwise the recovery page rebuilds
++		 * UBI against mtd->size (503 MiB / 4024 PEB) and the kernel
++		 * refuses to attach the volume table ("not enough PEBs"),
++		 * leaving the box stuck at "Waiting for root device /dev/fit0".
++		 */
 +		partition@700000 {
 +			label = "ubi";
-+			reg = <0x00700000 0x1f700000>;
++			reg = <0x00700000 0x1b700000>;
 +			compatible = "linux,ubi";
 +
 +			volumes {
@@ -671,10 +738,10 @@ index 00000000..eff30d57
 +			};
 +		};
 +
-+		/* reserved for bad block table */
-+		reserved_bmt@1fe00000 {
++		/* reserved for bad block table (UBI 2.0 keeps 66 MiB here) */
++		reserved_bmt@1be00000 {
 +			label = "reserved_bmt";
-+			reg = <0x1fe00000 0x00200000>;
++			reg = <0x1be00000 0x00420000>;
 +			read-only;
 +		};
 +	};
@@ -5715,3 +5782,108 @@ index 9dd647e4..aa2a823a 100644
      target:'SPI-NAND @ 0x600000',
      scope:'Write the 1 MiB chainloader slot',
      preserve:'All UBI firmware volumes and configuration data',
+diff --git a/net/lwip/httpd_recovery.c b/net/lwip/httpd_recovery.c
+index 23cd41e8..bcd3ba76 100644
+--- a/net/lwip/httpd_recovery.c
++++ b/net/lwip/httpd_recovery.c
+@@ -207,12 +207,23 @@ static enum upload_target current_target = TARGET_FIRMWARE;
+ struct recovery_ubi_layout {
+ 	const char *version;
+ 	const char *part;
++	/* Exact MTD partition size (starting at 0x700000) for this layout. */
++	unsigned long long size;
+ };
+ 
++/*
++ * The recovery page erases and rebuilds UBI using mtd->size. That size MUST
++ * equal the size declared by the selected layout AND the size in the OpenWrt
++ * FIT kernel DTB. Historically the U-Boot DTS said 503 MiB while layout 2.0
++ * and the kernel DTB said 439 MiB: the rebuilt volume table reserved 3942
++ * PEBs, the kernel saw only 3512, ubi_read_volume_table() failed with
++ * -ENOSPC and the box hung at "Waiting for root device /dev/fit0".
++ * recovery_force_ubi_rebuild() below now hard-checks this before erasing.
++ */
+ static const struct recovery_ubi_layout recovery_ubi_layouts[] = {
+-	{ "2.0", "ubi" },
+-	{ "1.5", "ubi1.5" },
+-	{ "1.0", "ubi1.0" },
++	{ "2.0", "ubi",    0x1b700000ULL }, /* 0x700000..0x1be00000, 439 MiB */
++	{ "1.5", "ubi1.5", 0x1d9c0000ULL }, /* 0x700000..0x1e0c0000 */
++	{ "1.0", "ubi1.0", 0x1f700000ULL }, /* 0x700000..0x1fe00000 */
+ };
+ 
+ static const struct recovery_ubi_layout *current_ubi_layout =
+@@ -1667,6 +1678,28 @@ static int recovery_force_ubi_rebuild(struct recovery_target *target)
+ 	if (IS_ERR_OR_NULL(mtd))
+ 		return IS_ERR(mtd) ? PTR_ERR(mtd) : -ENODEV;
+ 
++	/*
++	 * Hard check: rebuilding UBI against a partition that does not match
++	 * the selected layout produces a volume table the kernel cannot
++	 * attach. Refuse instead of silently writing an unbootable image.
++	 * This keeps every board/flash state reproducible: the check depends
++	 * only on source-level constants, never on the current volume table.
++	 */
++	if (current_ubi_layout &&
++	    (unsigned long long)mtd->size != current_ubi_layout->size) {
++		printf("httpd: UBI layout %s expects %llu bytes but MTD '%s' "
++		       "is %llu bytes - refusing to rebuild (DTB mismatch)\n",
++		       current_ubi_layout->version, current_ubi_layout->size,
++		       target->ubi_part, (unsigned long long)mtd->size);
++		put_mtd_device(mtd);
++		return -EINVAL;
++	}
++
++	printf("httpd: rebuilding UBI %s on '%s' (%llu bytes, %lu PEBs)\n",
++	       current_ubi_layout ? current_ubi_layout->version : "?",
++	       target->ubi_part, (unsigned long long)mtd->size,
++	       (unsigned long)(mtd->size / mtd->erasesize));
++
+ 	target->mtd = mtd;
+ 	target->cur_size = 0;
+ 	target->limit = mtd->size;
+@@ -2231,12 +2264,21 @@ static int recovery_ensure_preserved_ubi_volumes(struct recovery_target *target)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * W1701K declares ubi-volume-factory in the U-Boot DTS and reads
++	 * eeprom/MAC from &ubi_factory in the kernel DTB, but this list used
++	 * to omit it while board_late_init() still ran the factory sync for
++	 * W1701K -> "failed to prepare UBI volume 'factory': -28" on every
++	 * boot. Keep DTS / recovery page / board code consistent.
++	 */
+ 	if (of_machine_is_compatible("econet,xr1710g") ||
+ 	    of_machine_is_compatible("econet,xr1710g-ubi") ||
+ 	    of_machine_is_compatible("gemtek,xr1710g") ||
+ 	    of_machine_is_compatible("gemtek,xr1710g-ubi") ||
+ 	    of_machine_is_compatible("gemtek,w1700k") ||
+-	    of_machine_is_compatible("gemtek,w1700k-ubi")) {
++	    of_machine_is_compatible("gemtek,w1700k-ubi") ||
++	    of_machine_is_compatible("gemtek,w1701k") ||
++	    of_machine_is_compatible("gemtek,w1701k-ubi")) {
+ 		ret = recovery_ensure_ubi_volume_named("factory",
+ 						       RECOVERY_FACTORY_SIZE,
+ 						       UBI_STATIC_VOLUME);
+@@ -3031,8 +3073,20 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
+ 		prog_done = prog_erase_total + image_size;
+ 		recovery_release_target(&target);
+ 		prog_phase = 3;
+-		if (current_target == TARGET_FIRMWARE)
++		if (current_target == TARGET_FIRMWARE) {
++			/*
++			 * Rebuilding UBI erased the ubootenv/ubootenv2 volumes.
++			 * The live env is still valid in RAM, so write it back
++			 * into the freshly created volumes; otherwise every
++			 * board loses user settings (recovery_fport, etc.).
++			 */
++			if (env_save())
++				printf("httpd: WARNING: failed to restore U-Boot "
++				       "env after UBI rebuild\n");
++			else
++				printf("httpd: restored U-Boot env after UBI rebuild\n");
+ 			xr1710g_sync_factory_part(target.ubi_part);
++		}
+ 		return 0;
+ 	}
+ 
