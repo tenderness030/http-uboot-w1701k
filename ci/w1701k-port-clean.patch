@@ -604,7 +604,7 @@ index d9aedca1..f62dd31c 100644
  	}
 diff --git a/dts/upstream/src/arm64/airoha/w1701k.dts b/dts/upstream/src/arm64/airoha/w1701k.dts
 new file mode 100644
-index 00000000..edd577b9
+index 00000000..edca73b5
 --- /dev/null
 +++ b/dts/upstream/src/arm64/airoha/w1701k.dts
 @@ -0,0 +1,232 @@
@@ -788,10 +788,10 @@ index 00000000..edd577b9
 +			reg = <0x00700000 0x1f700000>;
 +		};
 +
-+		/* reserved for bad block table */
++		/* reserved for bad block table (66 MiB: 0x1be00000..0x20000000) */
 +		reserved_bmt@1be00000 {
 +			label = "reserved_bmt";
-+			reg = <0x1be00000 0x00420000>;
++			reg = <0x1be00000 0x04200000>;
 +			read-only;
 +		};
 +	};
