@@ -52,14 +52,17 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
    - `CONFIG_DEFAULT_DEVICE_TREE="airoha/w1701k"`、`CONFIG_DEFAULT_FDT_FILE="w1701k"`、
      `CONFIG_ENV_SOURCE_FILE="w1701k"`
    - 保留 `CONFIG_NET_LWIP=y`、`CONFIG_HTTPD_RECOVERY=y`、`CONFIG_BUILD_TARGET="u-boot.img"`
+     
 2. **`dts/upstream/src/arm64/airoha/w1701k.dts`**（新建）
    - compatible = `"gemtek,w1701k"`, `"gemtek,w1701k-ubi"`
    - UBI2 分区继承 XR1710G；删 pcie1、10G gdm1 外部 PHY、LAN LED
    - gdm2(phy15, 2500base-x, wan)、gdm4(phy14, 2500base-x, lan)
    - gsw_port1-4 disabled；mdio 定义 phy14/phy15 及 reset GPIO
+     
 3. **`arch/arm/dts/w1701k-u-boot.dtsi`**（新建）
    - 删 XR1710G 的外部 RTL8261 mdio-bus 节点和 `PHY_POL_INVERT`
    - `airoha,phy-poll-start = <14>; airoha,phy-poll-end = <16>;`
+     
 4. **`board/airoha/an7581/an7581_rfb.c`**（修改，**关键**）
    - `xr1710g_is_compatible()` 增加 W1701K 判定：
 
@@ -70,15 +73,19 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
 
    - 该函数控制 5 处功能：UBI 布局探测、factory 同步、运行时 MAC 同步、FDT MAC fixup、
      recovery 按键检测。不加则 Web 恢复不工作。
+   
 5. **`board/airoha/an7581/w1701k.env`**（新建）
    - 内容与 `xr1710g.env` 通用（bootargs 已 `root=/dev/fit0`，分区 `ubi`），无需特殊改动。
+     
 6. **`drivers/net/airoha_eth.c`**（修改）
    - keep-first-stage-link：保留一级 U-Boot 已建立的 2.5G 链路，不重新初始化 EN8811H
    - 修复 10G 路径破坏 EN8811H 链路、RX DROP 丢弃 sport `0x18` 帧、lld BSS OVERLAY、
      FDT fixup 掩盖布局错配、factory 卷/env 丢失等问题
+   
 7. **`net/lwip/httpd_recovery.c`**（修改）
    - UBI 2.0 / 1.5 / 1.0 三布局解析与错配拒绝；`/upload/uboot` 校验与刷写；
      `/backup/info`、`/backup/full.bin`、`/backup/mtdN.bin` 只读备份；`/about`、`/status`
+     
 8. **Web 页面与 fsdata**
    - `lib/lwip/httpd/htdocs/{backup,fail,index}.html`：`XR1710G` → `W1701K`
    - 无 host cc，用 Python 复刻 makefsdata 逻辑重生成 `fsdata_xr1710g.c`
