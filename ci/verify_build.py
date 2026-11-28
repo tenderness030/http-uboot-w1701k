@@ -88,12 +88,14 @@ def check_elf_and_payload(args):
     # 两个 EN8811H 口都作为 LAN：广播镜像到 fport4+2，WAN sport 0x2 的
     # DROP 帧也放行，单播按 peer fport 学习回发。默认开启，可用
     # recovery_dual_lan=0 关掉做单口对比。
-    if b"recovery dual-LAN fport 4+2" not in ubin_bytes:
-        fail("u-boot.bin 缺少 dual-LAN 启动提示（双口恢复改动未编进镜像）")
+    # printf 的格式串在二进制里是 "...recovery %s (fport=%u)"（dual-LAN 是
+    # 运行时 %s 的值），所以二进制只校验格式串片段，条件字符串在源码校验。
+    if b"recovery %s (fport=%u)" not in ubin_bytes:
+        fail("u-boot.bin 缺少 dual-LAN 启动提示格式串（双口恢复改动未编进镜像）")
     drv = open("drivers/net/airoha_eth.c", encoding="utf-8").read()
     for needle in ("airoha_recovery_dual_lan_enabled", "recovery_dual_lan",
-                   "mirror_ports[2] = { 4, 2 }", "sport == 0x2",
-                   "airoha_peer_fport_lookup(eth, packet)"):
+                   "dual-LAN fport 4+2", "mirror_ports[2] = { 4, 2 }",
+                   "sport == 0x2", "airoha_peer_fport_lookup(eth, packet)"):
         if needle not in drv:
             fail(f"airoha_eth.c 缺少 {needle}（双 LAN 改动不完整）")
     ok("airoha_eth.c/u-boot.bin: 双 2.5G LAN 恢复（镜像+WAN sport 放行+peer 回发）")
