@@ -141,29 +141,36 @@ def check_elf_and_payload(args):
         ok(f"DTB: {label} = {addr:#x}/{size:#x}（布局宽度正确）")
 
     # --- 一致性修复确实编进镜像（不依赖本机 env / 本机闪存状态）---
+    # 策略：上传时校验固件 DTB 的 UBI 宽度，不匹配就拒绝擦写；不再在启动时
+    # 篡改内核 DTB（fixup 会掩盖错误布局，导致系统"能起但网口/WiFi 坏"）。
     for s in (b"httpd: rebuilding UBI",
               b"refusing to rebuild (layout mismatch)",
-              b"aligned FDT partition", b"restored U-Boot env"):
+              b"UBI layout mismatch: firmware DTB declares",
+              b"refusing to erase/write", b"firmware layout OK",
+              b"restored U-Boot env"):
         if s not in ubin_bytes:
-            fail(f"u-boot.bin 缺少 {s!r}（UBI 分区一致性修复未编进镜像）")
-    ok("u-boot.bin: 含 UBI 尺寸校验 / 内核 DTB fixup / env 恢复")
+            fail(f"u-boot.bin 缺少 {s!r}（布局校验/一致性修复未编进镜像）")
+    if b"aligned FDT partition" in ubin_bytes:
+        fail("u-boot.bin 仍含 'aligned FDT partition'（内核 DTB fixup 未移除）")
+    ok("u-boot.bin: 含上传时布局校验/拒绝擦写/env 恢复，且无 DTB fixup")
 
     rec = open("net/lwip/httpd_recovery.c", encoding="utf-8").read()
     # 注意：该 printf 在 C 源码里被拆成多个字符串字面量，编译后才会拼成
     # 完整句子；这里只校验独立存在的片段（完整句子已在 u-boot.bin 校验过）。
     for needle in ("0x1b700000ULL", "(layout mismatch)",
+                   "recovery_validate_firmware_layout",
+                   "recovery_firmware_ubi_size", "recovery_fdt_ubi_size",
                    "env_save()", "restored U-Boot env"):
         if needle not in rec:
             fail(f"httpd_recovery.c 缺少 {needle}")
-    ok("httpd_recovery.c: layout 尺寸 / 严格硬校验 / env 恢复齐全")
+    ok("httpd_recovery.c: 固件 DTB 布局解析 / 严格硬校验 / env 恢复齐全")
 
     rfb = open("board/airoha/an7581/an7581_rfb.c", encoding="utf-8").read()
-    for needle in ("xr1710g_fixup_fdt_ubi_parts",
-                   "0x1d9c0000ULL", "0x1f700000ULL",
-                   "xr1710g_active_ubi_layout->size"):
-        if needle not in rfb:
-            fail(f"an7581_rfb.c 缺少 {needle}")
-    ok("an7581_rfb.c: 内核 DTB fixup 按检测到的 UBI 布局宽度对齐")
+    if "xr1710g_fixup_fdt_ubi_parts" in rfb:
+        fail("an7581_rfb.c 仍含 xr1710g_fixup_fdt_ubi_parts（应改为上传时拒绝）")
+    if "recovery_validate_firmware_layout" not in rfb:
+        fail("an7581_rfb.c 缺少 fixup 移除说明")
+    ok("an7581_rfb.c: 内核 DTB 分区 fixup 已移除，改由上传时校验")
 
     # --- fsdata: 文件名终止符与 HTTP 头偏移 ---
     # fs_open() 用 strcmp(name, f->name)，name 必须 NUL 终止；而 file->data
