@@ -3,7 +3,7 @@
 <head>
 <meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>XR1710G Recovery Mode</title>
+<title>W1701K Recovery Mode</title>
 <style>
 :root{
   color-scheme:light;
@@ -332,7 +332,7 @@ a.nav-button{text-decoration:none}
 <div class='app'>
   <aside class='sidebar'>
     <div class='brand'>
-      <div><strong>XR1710G Recovery Mode</strong><span>Recovery WebUI</span></div>
+      <div><strong>W1701K Recovery Mode</strong><span>Recovery WebUI</span></div>
     </div>
     <p class='nav-label'>Recovery</p>
     <nav class='nav' aria-label='Recovery target'>
@@ -420,7 +420,7 @@ a.nav-button{text-decoration:none}
           </aside>
         </div>
       </section>
-      <footer class='footer' id='footer-version'>XR1710G HTTP Recovery</footer>
+      <footer class='footer' id='footer-version'>W1701K HTTP Recovery</footer>
     </div>
   </main>
 </div>
@@ -447,7 +447,7 @@ var profiles={
   },
   uboot:{
     title:'Update U-Boot',
-    copy:'Upload an XR1710G chainloader image. Only the raw U-Boot slot will be written.',
+    copy:'Upload an W1701K chainloader image. Only the raw U-Boot slot will be written.',
     target:'SPI-NAND @ 0x600000',
     scope:'Write the 1 MiB chainloader slot',
     preserve:'All UBI firmware volumes and configuration data',
@@ -458,10 +458,93 @@ var profiles={
 };
 
 var layouts={
-  '2.0':{part:'ubi',size:'439 MiB',end:'0x1be00000',help:'Current safe layout with 66 MiB reserved for vendor BMT/BBT.'},
-  '1.5':{part:'ubi1.5',size:'473.75 MiB',end:'0x1e0c0000',help:'Intermediate layout with 31.25 MiB reserved for vendor BMT/BBT.'},
-  '1.0':{part:'ubi1.0',size:'503 MiB',end:'0x1fe00000',help:'Legacy layout. Select only for an image and chainloader built for UBI 1.0.',warning:true}
+  '2.0':{part:'ubi',size:'439 MiB',reg:0x1b700000,end:'0x1be00000',help:'Current safe layout with 66 MiB reserved for vendor BMT/BBT.'},
+  '1.5':{part:'ubi1.5',size:'473.75 MiB',reg:0x1d9c0000,end:'0x1e0c0000',help:'Intermediate layout with 31.25 MiB reserved for vendor BMT/BBT.'},
+  '1.0':{part:'ubi1.0',size:'503 MiB',reg:0x1f700000,end:'0x1fe00000',help:'Legacy layout. Select only for an image and chainloader built for UBI 1.0.',warning:true}
 };
+var detectedLayout=null;
+var FDT_MAGIC=0xd00dfeed;
+
+function be32(buf,off){return ((buf[off]<<24)|(buf[off+1]<<16)|(buf[off+2]<<8)|buf[off+3])>>>0;}
+function align4(n){return (n+3)&~3;}
+
+function cstr(buf,off,limit){
+  var end=off;
+  while(end<limit&&buf[end]!==0)end++;
+  return String.fromCharCode.apply(null,buf.subarray(off,end));
+}
+
+function ubiSizeFromDtb(buf){
+  if(buf.length<28||be32(buf,0)!==FDT_MAGIC)return 0;
+  var total=be32(buf,4),offDt=be32(buf,8),offStr=be32(buf,12);
+  if(total>buf.length||offDt>=total||offStr>=total)return 0;
+  var p=offDt,depth=0,targetDepth=-1,inUbi=false,result=0;
+  while(p+4<=total){
+    var tag=be32(buf,p);
+    if(tag===9)break;
+    if(tag===1){p=align4(p+4);while(buf[p]!==0)p++;p=align4(p+1);depth++;continue;}
+    if(tag===2){
+      if(inUbi&&depth===targetDepth){inUbi=false;targetDepth=-1;}
+      depth--;if(depth<0)break;p+=4;continue;
+    }
+    if(tag===3){
+      var len=be32(buf,p+4),nameoff=be32(buf,p+8),data=p+12;
+      p=align4(data+len);
+      var name=cstr(buf,offStr+nameoff,total);
+      if(name==='label'&&len>=4&&cstr(buf,data,data+len)==='ubi'){inUbi=true;targetDepth=depth;continue;}
+      if(inUbi&&depth===targetDepth&&name==='reg'&&len===8&&be32(buf,data)===0x00700000){
+        result=be32(buf,data+4);if(result)break;
+      }
+      continue;
+    }
+    p+=4;
+  }
+  return result;
+}
+
+async function detectFirmwareLayout(file){
+  detectedLayout=null;
+  if(activeTarget!=='firmware'||!file)return;
+  try{
+    var head=new Uint8Array(await file.slice(0,Math.min(4*1024*1024,file.size)).arrayBuffer());
+    if(head.length<28||be32(head,0)!==FDT_MAGIC)return;
+    var total=be32(head,4),offDt=be32(head,8),offStr=be32(head,12);
+    if(total>head.length||offDt>=total||offStr>=total)return;
+    var p=offDt,depth=0,imgDepth=-1,inFdt=false,pos=0,sz=0,dtsize=0;
+    while(p+4<=total){
+      var tag=be32(head,p);
+      if(tag===9)break;
+      if(tag===1){
+        var ns=p+4,ne=ns;while(ne<total&&head[ne]!==0)ne++;
+        var nm=cstr(head,ns,ne);
+        if(nm==='fdt-1'){inFdt=true;imgDepth=depth+1;pos=sz=0;}
+        p=align4(ne+1);depth++;continue;
+      }
+      if(tag===2){
+        if(inFdt&&depth===imgDepth){
+          if(pos&&sz){
+            var dtb=new Uint8Array(await file.slice(pos,pos+Math.min(sz,256*1024)).arrayBuffer());
+            dtsize=ubiSizeFromDtb(dtb);
+            if(dtsize)break;
+          }
+          inFdt=false;
+        }
+        depth--;if(depth<0)break;p+=4;continue;
+      }
+      if(tag===3){
+        var len=be32(head,p+4),nameoff=be32(head,p+8),data=p+12;
+        p=align4(data+len);
+        if(!inFdt||depth!==imgDepth)continue;
+        var pname=cstr(head,offStr+nameoff,total);
+        if(pname==='data-position'&&len===4)pos=be32(head,data);
+        else if(pname==='data-size'&&len===4)sz=be32(head,data);
+        continue;
+      }
+      p+=4;
+    }
+    for(var key in layouts){if(layouts[key].reg===dtsize){detectedLayout=key;break;}}
+  }catch(e){detectedLayout=null;}
+}
 
 var fileInput=document.getElementById('file-input');
 var chooseButton=document.getElementById('choose-button');
@@ -480,8 +563,13 @@ function updateLayout(){
   var layout=layouts[selectedLayout]||layouts['2.0'];
   layoutBlock.hidden=activeTarget!=='firmware';
   layoutSelect.value=selectedLayout;
-  layoutHelp.textContent=layout.help;
-  layoutHelp.className='layout-help'+(layout.warning?' warning':'');
+  var hint=layout.help;
+  if(activeTarget==='firmware'&&detectedLayout){
+    if(detectedLayout===selectedLayout)hint='Image requires UBI '+detectedLayout+' — matched. '+layout.help;
+    else hint='WARNING: image requires UBI '+detectedLayout+', not '+selectedLayout+'. '+layout.help;
+  }
+  layoutHelp.textContent=hint;
+  layoutHelp.className='layout-help'+((layout.warning||(detectedLayout&&detectedLayout!==selectedLayout))?' warning':'');
   if(activeTarget==='firmware'){
     document.getElementById('target-value').textContent=layout.part+':fit ('+layout.size+', ends '+layout.end+')';
   }
@@ -533,6 +621,7 @@ function fileError(){
 function validateFile(){
   var error=fileError();
   fileHelp.className='file-help';
+  var mismatch=activeTarget==='firmware'&&detectedLayout&&detectedLayout!==selectedLayout;
   if(!selectedFile){
     fileName.textContent='No file selected';
     fileName.className='file-name';
@@ -545,12 +634,18 @@ function validateFile(){
       fileHelp.textContent=error;
       fileHelp.classList.add('error');
       statusMessage.textContent='The selected file does not meet the target requirements.';
+    }else if(mismatch){
+      fileHelp.textContent='Layout mismatch: image needs '+detectedLayout+' but '+selectedLayout+' is selected.';
+      fileHelp.classList.add('error');
+      statusMessage.textContent='Choose the matching layout ('+detectedLayout+') or the device will reject the upload.';
     }else{
-      fileHelp.textContent='File ready.';
+      var extra=detectedLayout?' (detected UBI '+detectedLayout+')':'';
+      fileHelp.textContent='File ready.'+extra;
       fileHelp.classList.add('ok');
       statusMessage.textContent='Ready to upload.';
     }
   }
+  if(mismatch)fileHelp.classList.add('error');
   uploadButton.disabled=busy||!selectedFile||!!error;
 }
 
@@ -705,7 +800,18 @@ for(var i=0;i<navButtons.length;i++){
   });
 }
 chooseButton.addEventListener('click',function(){if(!busy)fileInput.click()});
-fileInput.addEventListener('change',function(){selectedFile=this.files[0]||null;validateFile()});
+fileInput.addEventListener('change',async function(){
+  selectedFile=this.files[0]||null;
+  detectedLayout=null;
+  validateFile();
+  if(!selectedFile)return;
+  await detectFirmwareLayout(selectedFile);
+  if(detectedLayout&&detectedLayout!==selectedLayout){
+    selectedLayout=detectedLayout;
+    updateLayout();
+  }
+  validateFile();
+});
 layoutSelect.addEventListener('change',function(){
   if(busy)return;
   selectedLayout=layouts[this.value]?this.value:'2.0';

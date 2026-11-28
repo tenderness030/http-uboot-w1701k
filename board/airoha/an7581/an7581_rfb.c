@@ -49,12 +49,14 @@ DECLARE_GLOBAL_DATA_PTR;
 struct xr1710g_ubi_layout {
 	const char *version;
 	const char *part;
+	/* Width of the MTD partition starting at 0x700000 (YYH upstream). */
+	unsigned long long size;
 };
 
 static const struct xr1710g_ubi_layout xr1710g_ubi_layouts[] = {
-	{ "2.0", XR1710G_UBI_PART },
-	{ "1.5", "ubi1.5" },
-	{ "1.0", "ubi1.0" },
+	{ "2.0", XR1710G_UBI_PART, 0x1b700000ULL },
+	{ "1.5", "ubi1.5",         0x1d9c0000ULL },
+	{ "1.0", "ubi1.0",         0x1f700000ULL },
 };
 
 static const struct xr1710g_ubi_layout *xr1710g_active_ubi_layout =
@@ -76,7 +78,9 @@ static bool xr1710g_is_compatible(void)
 	return of_machine_is_compatible("econet,xr1710g") ||
 	       of_machine_is_compatible("econet,xr1710g-ubi") ||
 	       of_machine_is_compatible("gemtek,xr1710g") ||
-	       of_machine_is_compatible("gemtek,xr1710g-ubi");
+	       of_machine_is_compatible("gemtek,xr1710g-ubi") ||
+	       of_machine_is_compatible("gemtek,w1701k") ||
+	       of_machine_is_compatible("gemtek,w1701k-ubi");
 }
 
 static void xr1710g_clrsetbits_le32(uintptr_t addr, u32 clear, u32 set)
@@ -617,6 +621,18 @@ static void xr1710g_fixup_fdt_macs(void *blob)
 	}
 }
 
+/*
+ * NOTE: We deliberately do NOT rewrite the kernel DTB's UBI partitions here.
+ *
+ * The recovery page is responsible for rejecting an upload whose embedded DTB
+ * does not match the layout selected by the user (see
+ * recovery_validate_firmware_layout() in httpd_recovery.c). Rewriting the DTB
+ * to hide a layout mismatch would let a wrongly-formatted UBI volume table be
+ * accepted by the kernel: the box appears to boot but the volume table / FIT
+ * contents do not match the flashed layout, and networking/WiFi fail. It is
+ * safer to refuse the flash up front than to paper over it at boot time.
+ */
+
 int board_init(void)
 {
 	/* address of boot parameters */
@@ -697,6 +713,8 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 		return 0;
 
 	xr1710g_fixup_fdt_macs(blob);
+	/* UBI partitions are NOT rewritten: layout mismatch is rejected at
+	 * upload time by recovery_validate_firmware_layout(). */
 
 	return 0;
 }

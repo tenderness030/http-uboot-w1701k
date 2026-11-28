@@ -207,12 +207,23 @@ static enum upload_target current_target = TARGET_FIRMWARE;
 struct recovery_ubi_layout {
 	const char *version;
 	const char *part;
+	/* Exact MTD partition size (starting at 0x700000) for this layout. */
+	unsigned long long size;
 };
 
+/*
+ * The recovery page erases and rebuilds UBI using mtd->size. That size MUST
+ * equal the size declared by the selected layout AND the size in the OpenWrt
+ * FIT kernel DTB. Historically the U-Boot DTS said 503 MiB while layout 2.0
+ * and the kernel DTB said 439 MiB: the rebuilt volume table reserved 3942
+ * PEBs, the kernel saw only 3512, ubi_read_volume_table() failed with
+ * -ENOSPC and the box hung at "Waiting for root device /dev/fit0".
+ * recovery_force_ubi_rebuild() below now hard-checks this before erasing.
+ */
 static const struct recovery_ubi_layout recovery_ubi_layouts[] = {
-	{ "2.0", "ubi" },
-	{ "1.5", "ubi1.5" },
-	{ "1.0", "ubi1.0" },
+	{ "2.0", "ubi",    0x1b700000ULL }, /* 0x700000..0x1be00000, 439 MiB */
+	{ "1.5", "ubi1.5", 0x1d9c0000ULL }, /* 0x700000..0x1e0c0000 */
+	{ "1.0", "ubi1.0", 0x1f700000ULL }, /* 0x700000..0x1fe00000 */
 };
 
 static const struct recovery_ubi_layout *current_ubi_layout =
@@ -1667,6 +1678,30 @@ static int recovery_force_ubi_rebuild(struct recovery_target *target)
 	if (IS_ERR_OR_NULL(mtd))
 		return IS_ERR(mtd) ? PTR_ERR(mtd) : -ENODEV;
 
+	/*
+	 * Each layout has its own MTD partition with the same start address
+	 * but a version-specific width (YYH upstream design). Rebuilding UBI
+	 * against a partition of a different width produces a volume table
+	 * the kernel cannot attach, so refuse any mismatch instead of writing
+	 * an unbootable image. This is independent of the board's current
+	 * volume table, i.e. identical for every machine running this release.
+	 */
+	if (current_ubi_layout &&
+	    (unsigned long long)mtd->size != current_ubi_layout->size) {
+		printf("httpd: UBI layout %s expects %llu bytes but MTD '%s' "
+		       "is %llu bytes - refusing to rebuild "
+		       "(layout mismatch)\n",
+		       current_ubi_layout->version, current_ubi_layout->size,
+		       target->ubi_part, (unsigned long long)mtd->size);
+		put_mtd_device(mtd);
+		return -EINVAL;
+	}
+
+	printf("httpd: rebuilding UBI %s on '%s' (%llu bytes, %lu PEBs)\n",
+	       current_ubi_layout ? current_ubi_layout->version : "?",
+	       target->ubi_part, (unsigned long long)mtd->size,
+	       (unsigned long)(mtd->size / mtd->erasesize));
+
 	target->mtd = mtd;
 	target->cur_size = 0;
 	target->limit = mtd->size;
@@ -1709,6 +1744,288 @@ static int recovery_validate_uboot_slot_image(const void *image, size_t size)
 		return -EINVAL;
 	}
 
+	return 0;
+}
+
+/*
+ * FDT structure-block tags / header layout (see scripts/dtc/libfdt/fdt.h).
+ * We parse by hand instead of using libfdt to keep this self-contained and
+ * independent of gd->fdt_blob / working_fdt.
+ */
+#define RECOVERY_FDT_BEGIN_NODE	1
+#define RECOVERY_FDT_END_NODE	2
+#define RECOVERY_FDT_PROP	3
+#define RECOVERY_FDT_END		9
+#define RECOVERY_FDT_V1_SIZE	(7 * 4)
+
+/* Skip a NUL-terminated string, 4-byte aligned. */
+static const u8 *recovery_fdt_align4(const u8 *p)
+{
+	return (const u8 *)(((uintptr_t)p + 3) & ~3UL);
+}
+
+/*
+ * Locate the "ubi" partition in a flat device tree and return its reg size
+ * (the second cell of <0x00700000 SIZE>). Returns 0 if no 2-cell ubi reg is
+ * found. The DTB walked here comes from the "fdt-1" image inside the uploaded
+ * FIT, i.e. the layout the firmware itself was built for.
+ */
+static u32 recovery_fdt_ubi_size(const u8 *dtb, size_t dtb_size)
+{
+	const u8 *dt_end, *p, *strings;
+	u32 totalsize, off_dt, off_str;
+	u32 best = 0;
+
+	if (dtb_size < RECOVERY_FDT_V1_SIZE ||
+	    recovery_be32_to_cpu(dtb) != RECOVERY_FDT_MAGIC)
+		return 0;
+
+	totalsize = recovery_be32_to_cpu(dtb + 4);
+	if (totalsize > dtb_size || totalsize < RECOVERY_FDT_V1_SIZE)
+		return 0;
+
+	off_dt = recovery_be32_to_cpu(dtb + 8);
+	off_str = recovery_be32_to_cpu(dtb + 12);
+	if (off_dt >= totalsize || off_str >= totalsize)
+		return 0;
+	strings = dtb + off_str;
+
+	p = dtb + off_dt;
+	dt_end = dtb + totalsize;
+
+	/*
+	 * Flat walk of the structure block. We track whether we are inside a
+	 * node whose "label" property equals "ubi"; when its 8-byte reg shows
+	 * up we read cell[1]. Depth lets us stop tracking after leaving it.
+	 */
+	{
+		const u8 *cursor = p;
+		const u8 *target = NULL;
+		int depth = 0, target_depth = -1;
+
+		while (cursor + 4 <= dt_end) {
+			u32 tag = recovery_be32_to_cpu(cursor);
+
+			if (tag == RECOVERY_FDT_END)
+				break;
+
+			if (tag == RECOVERY_FDT_BEGIN_NODE) {
+				const u8 *name = cursor + 4;
+				const u8 *q = name;
+
+				while (q < dt_end && *q)
+					q++;
+				cursor = recovery_fdt_align4(q + 1);
+				depth++;
+				continue;
+			}
+
+			if (tag == RECOVERY_FDT_END_NODE) {
+				if (target && depth == target_depth) {
+					target = NULL;
+					target_depth = -1;
+				}
+				depth--;
+				if (depth < 0)
+					break;
+				cursor += 4;
+				continue;
+			}
+
+			if (tag == RECOVERY_FDT_PROP) {
+				u32 len = recovery_be32_to_cpu(cursor + 4);
+				u32 nameoff = recovery_be32_to_cpu(cursor + 8);
+				const u8 *data = cursor + 12;
+				const char *pname;
+
+				cursor = recovery_fdt_align4(data + len);
+				if (nameoff >= totalsize - off_str)
+					continue;
+				pname = (const char *)strings + nameoff;
+
+				if (!strcmp(pname, "label") && len >= 4 &&
+				    !memcmp(data, "ubi", 4)) {
+					target = data;
+					target_depth = depth;
+					continue;
+				}
+				if (target && depth == target_depth &&
+				    !strcmp(pname, "reg") && len == 8) {
+					u32 addr = recovery_be32_to_cpu(data);
+					u32 size = recovery_be32_to_cpu(data + 4);
+					if (addr == 0x00700000 && size && !best)
+						best = size;
+				}
+				continue;
+			}
+
+			/* NOP or unknown tag */
+			cursor += 4;
+		}
+	}
+
+	return best;
+}
+
+/*
+ * Read the UBI partition width embedded in an uploaded OpenWrt FIT image.
+ *
+ * OpenWrt sysupgrade.itb has an "images" node with a "fdt-1" child whose
+ * type is "flat_dt"; its data is the kernel DTB that declares
+ *   partition@700000 { label = "ubi"; reg = <0x00700000 SIZE>; };
+ * SIZE is 0x1b700000 for UBI 2.0, 0x1d9c0000 for 1.5, 0x1f700000 for 1.0.
+ *
+ * We only need two fields of the FIT header (off_dt_struct / off_dt_strings)
+ * and the standard FDT tag walk, so a small self-contained parser is enough.
+ * Returns 0 when no usable DTB/ubi node is present.
+ */
+static u32 recovery_firmware_ubi_size(const void *image, size_t size)
+{
+	const u8 *fit = image;
+	const u8 *strings, *p, *fit_end;
+	u32 totalsize, off_dt, off_str;
+	u32 result = 0;
+
+	if (size < RECOVERY_FDT_V1_SIZE ||
+	    recovery_be32_to_cpu(fit) != RECOVERY_FDT_MAGIC)
+		return 0;
+
+	totalsize = recovery_be32_to_cpu(fit + 4);
+	if (totalsize > size || totalsize < RECOVERY_FDT_V1_SIZE)
+		return 0;
+
+	off_dt = recovery_be32_to_cpu(fit + 8);
+	off_str = recovery_be32_to_cpu(fit + 12);
+	if (off_dt >= totalsize || off_str >= totalsize)
+		return 0;
+	strings = fit + off_str;
+	fit_end = fit + totalsize;
+
+	/*
+	 * Walk FIT structure block. When inside the "fdt-1" image node, a
+	 * "data-position"/"data-size" pair gives us the kernel DTB location.
+	 * (U-Boot/OpenWrt FIT uses these two props for large payloads.)
+	 */
+	p = fit + off_dt;
+	{
+		const u8 *cursor = p;
+		int depth = 0, image_depth = -1;
+		bool in_fdt_image = false;
+		u32 data_pos = 0, data_sz = 0;
+
+		while (cursor + 4 <= fit_end) {
+			u32 tag = recovery_be32_to_cpu(cursor);
+
+			if (tag == RECOVERY_FDT_END)
+				break;
+
+			if (tag == RECOVERY_FDT_BEGIN_NODE) {
+				const u8 *name = cursor + 4;
+				const u8 *q = name;
+
+				while (q < fit_end && *q)
+					q++;
+				/* Node name "fdt-1" marks the DTB image. */
+				if (!memcmp(name, "fdt", 3) &&
+				    q - name >= 5) {
+					in_fdt_image = true;
+					image_depth = depth + 1;
+					data_pos = data_sz = 0;
+				}
+				cursor = recovery_fdt_align4(q + 1);
+				depth++;
+				continue;
+			}
+
+			if (tag == RECOVERY_FDT_END_NODE) {
+				/*
+				 * Only the END_NODE of fdt-1 itself closes the image.
+				 * Its hash-1/hash-2 children also emit END_NODE at a
+				 * deeper level; do not clear state for those.
+				 */
+				if (in_fdt_image && depth == image_depth) {
+					if (data_pos && data_sz &&
+					    data_pos + data_sz <= size) {
+						result = recovery_fdt_ubi_size(
+							fit + data_pos, data_sz);
+						if (result)
+							break;
+					}
+					in_fdt_image = false;
+				}
+				depth--;
+				if (depth < 0)
+					break;
+				cursor += 4;
+				continue;
+			}
+
+			if (tag == RECOVERY_FDT_PROP) {
+				u32 len = recovery_be32_to_cpu(cursor + 4);
+				u32 nameoff = recovery_be32_to_cpu(cursor + 8);
+				const u8 *data = cursor + 12;
+				const char *pname;
+
+				cursor = recovery_fdt_align4(data + len);
+				if (!in_fdt_image || depth != image_depth)
+					continue;
+				if (nameoff >= totalsize - off_str)
+					continue;
+				pname = (const char *)strings + nameoff;
+				if (!strcmp(pname, "data-position") && len == 4)
+					data_pos = recovery_be32_to_cpu(data);
+				else if (!strcmp(pname, "data-size") && len == 4)
+					data_sz = recovery_be32_to_cpu(data);
+				else if (!strcmp(pname, "data") && len >= 4) {
+					/* Inline data: convert absolute pointer to
+					 * an offset from the FIT base. */
+					data_pos = (u32)(data - fit);
+					data_sz = len;
+				}
+				continue;
+			}
+
+			cursor += 4;
+		}
+	}
+
+	return result;
+}
+
+/*
+ * Reject an upload whose embedded DTB declares an UBI layout different from
+ * the one selected on the recovery page. Formatting UBI at the wrong width
+ * produces a volume table the firmware cannot attach; previously U-Boot tried
+ * to hide this by rewriting the kernel DTB at boot, which let the box boot
+ * with a mismatched volume table (networking/WiFi broken). Refuse up front.
+ */
+static int recovery_validate_firmware_layout(const void *image, size_t size)
+{
+	u32 fw_size, selected;
+
+	if (!current_ubi_layout)
+		return 0;
+
+	fw_size = recovery_firmware_ubi_size(image, size);
+	selected = (u32)current_ubi_layout->size;
+
+	if (!fw_size) {
+		printf("httpd: WARNING: could not read UBI layout from firmware "
+		       "DTB; refusing to flash to layout %s\n",
+		       current_ubi_layout->version);
+		return -EINVAL;
+	}
+
+	if (fw_size != selected) {
+		printf("httpd: UBI layout mismatch: firmware DTB declares "
+		       "0x%x bytes but selected layout %s is 0x%x bytes - "
+		       "refusing to erase/write. Select the matching layout.\n",
+		       fw_size, current_ubi_layout->version, selected);
+		return -EINVAL;
+	}
+
+	printf("httpd: firmware layout OK: DTB ubi=0x%x matches layout %s\n",
+	       fw_size, current_ubi_layout->version);
 	return 0;
 }
 
@@ -2231,12 +2548,21 @@ static int recovery_ensure_preserved_ubi_volumes(struct recovery_target *target)
 	if (ret)
 		return ret;
 
+	/*
+	 * W1701K declares ubi-volume-factory in the U-Boot DTS and reads
+	 * eeprom/MAC from &ubi_factory in the kernel DTB, but this list used
+	 * to omit it while board_late_init() still ran the factory sync for
+	 * W1701K -> "failed to prepare UBI volume 'factory': -28" on every
+	 * boot. Keep DTS / recovery page / board code consistent.
+	 */
 	if (of_machine_is_compatible("econet,xr1710g") ||
 	    of_machine_is_compatible("econet,xr1710g-ubi") ||
 	    of_machine_is_compatible("gemtek,xr1710g") ||
 	    of_machine_is_compatible("gemtek,xr1710g-ubi") ||
 	    of_machine_is_compatible("gemtek,w1700k") ||
-	    of_machine_is_compatible("gemtek,w1700k-ubi")) {
+	    of_machine_is_compatible("gemtek,w1700k-ubi") ||
+	    of_machine_is_compatible("gemtek,w1701k") ||
+	    of_machine_is_compatible("gemtek,w1701k-ubi")) {
 		ret = recovery_ensure_ubi_volume_named("factory",
 						       RECOVERY_FACTORY_SIZE,
 						       UBI_STATIC_VOLUME);
@@ -2920,6 +3246,21 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 		return ret;
 	}
 
+	/*
+	 * Check layout BEFORE any erase/write. A firmware built for a different
+	 * UBI width must be rejected outright; the old approach of fixing up the
+	 * kernel DTB at boot hid this mismatch and produced a half-working box.
+	 */
+	if (current_target == TARGET_FIRMWARE &&
+	    target.backend == RECOVERY_BACKEND_UBI) {
+		ret = recovery_validate_firmware_layout(image, image_size);
+		if (ret) {
+			recovery_release_target(&target);
+			prog_phase = -1;
+			return ret;
+		}
+	}
+
 	if (current_target == TARGET_FIRMWARE &&
 	    target.backend == RECOVERY_BACKEND_UBI) {
 		ret = recovery_force_ubi_rebuild(&target);
@@ -3031,8 +3372,20 @@ static int flash_image(struct recovery_status_led_ctrl *status_leds)
 		prog_done = prog_erase_total + image_size;
 		recovery_release_target(&target);
 		prog_phase = 3;
-		if (current_target == TARGET_FIRMWARE)
+		if (current_target == TARGET_FIRMWARE) {
+			/*
+			 * Rebuilding UBI erased the ubootenv/ubootenv2 volumes.
+			 * The live env is still valid in RAM, so write it back
+			 * into the freshly created volumes; otherwise every
+			 * board loses user settings (recovery_fport, etc.).
+			 */
+			if (env_save())
+				printf("httpd: WARNING: failed to restore U-Boot "
+				       "env after UBI rebuild\n");
+			else
+				printf("httpd: restored U-Boot env after UBI rebuild\n");
 			xr1710g_sync_factory_part(target.ubi_part);
+		}
 		return 0;
 	}
 

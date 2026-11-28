@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0+
+
+#include "an7581-u-boot.dtsi"
+
+/ {
+	/*
+	 * The stock first-stage loader does not populate RAM size for the
+	 * second-stage image, so describe the verified 2 GiB layout here.
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x0 0x80000000>;
+	};
+};
+
+&snfi {
+	status = "okay";
+};
+
+&switch {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio_pins>;
+	/*
+	 * W1701K has no external RTL8261 10G PHY. Its two 2.5GbE ports use
+	 * the internal switch PHYs at MDIO addresses 14 (LAN) and 15 (WAN),
+	 * so recovery Ethernet must poll that window instead of the
+	 * XR1710G default of 5..10.
+	 */
+	airoha,phy-poll-start = <14>;
+	airoha,phy-poll-end = <16>;
+};
+
+/*
+ * W1701K 双 2.5G 口：gdm2=WAN(phy15), gdm4=LAN(phy14)，走 switch 内部 MDIO。
+ * 这些 label 由 an7581-u-boot.dtsi 定义，故必须放在 include 之后。
+ *
+ * NOTE: airoha_eth.c in this tree does NOT parse phy-handle / phy-mode / pcs
+ * from the DTS at all - its whole recovery datapath is hard-coded for the
+ * XR1710G (1G switch ports + 10G RTL8261/USXGMII GDM4).  Removing the `pcs`
+ * properties below only keeps the DT self-consistent; the real fix is the
+ * `airoha,keep-first-stage-link` switch on &eth, which makes U-Boot skip the
+ * destructive 10G SerDes/PCS re-training and keeps the first-stage loader's
+ * EN8811H HSGMII_2.5 link.  See drivers/net/airoha_eth.c.
+ */
+&gdm2 {
+	/delete-property/ pcs;
+	status = "okay";
+	phy-handle = <&phy15>;
+	phy-mode = "2500base-x";
+	openwrt,netdev-name = "wan";
+};
+
+&gdm4 {
+	/delete-property/ pcs;
+	status = "okay";
+	phy-handle = <&phy14>;
+	phy-mode = "2500base-x";
+	openwrt,netdev-name = "lan";
+};
+
+/*
+ * The stock first-stage loader already initialised both Airoha EN8811H PHYs
+ * in HSGMII_2.5 mode (MD32 firmware + CDR/polarity calibration).  Tell the
+ * recovery U-Boot to keep that link instead of re-training the SerDes to the
+ * XR1710G 10G USXGMII mode.
+ */
+&eth {
+	airoha,keep-first-stage-link;
+};
+
+&mdio {
+	phy14: ethernet-phy@14 {
+		reg = <14>;
+		reset-assert-us = <10000>;
+		reset-deassert-us = <20000>;
+		reset-gpios = <&en7581_pinctrl 46 GPIO_ACTIVE_LOW>;
+	};
+
+	phy15: ethernet-phy@15 {
+		reg = <15>;
+		reset-assert-us = <10000>;
+		reset-deassert-us = <20000>;
+		reset-gpios = <&en7581_pinctrl 27 GPIO_ACTIVE_LOW>;
+	};
+};
