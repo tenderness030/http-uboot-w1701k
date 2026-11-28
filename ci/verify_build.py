@@ -123,13 +123,14 @@ def check_elf_and_payload(args):
              "（w1701k-u-boot.dtsi 改动未进 DTB，驱动不会进入 2.5G 模式）")
     ok("DTB: &eth 带 airoha,keep-first-stage-link")
 
-    # --- 发布版通用性：U-Boot 侧 UBI 分区必须是"最大视图" ---
-    # 发布出去的同一个 U-Boot 会刷到不同机器上，那些机器可能已有
-    # UBI 1.0/1.5/2.0 卷表。分区不能写死成某一种布局尺寸，否则会
-    # 破坏别的机器原有系统。内核 DTB 由 ft_board_setup() 在启动时按
-    # 实时 mtd->size 对齐，因此三方永远自洽。
-    for label, addr, size in (("ubi", 0x00700000, 0x1F700000),
-                              ("reserved_bmt", 0x1FE00000, 0x00200000)):
+    # --- 发布版通用性：同一起始地址 + 按 UBI 版本的三种宽度 ---
+    # YYH 上游设计：ubi / ubi1.5 / ubi1.0 都从 0x700000 开始，宽度分别
+    # 439 / 473.75 / 503 MiB。恢复页按所选 layout 用对应分区重建 UBI，
+    # 所以同一个 release 镜像可服务使用不同 UBI 布局的机器。
+    for label, addr, size in (("ubi",          0x00700000, 0x1B700000),
+                              ("ubi1.5",       0x00700000, 0x1D9C0000),
+                              ("ubi1.0",       0x00700000, 0x1F700000),
+                              ("reserved_bmt", 0x1BE00000, 0x04200000)):
         m = re.search(r'label\s*=\s*"' + label + r'"\s*;\s*reg\s*=\s*<([^>]+)>',
                       dts)
         if not m:
@@ -137,11 +138,11 @@ def check_elf_and_payload(args):
         cells = [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m.group(1))]
         if len(cells) < 2 or cells[0] != addr or cells[1] != size:
             fail(f"DTB: {label} 分区 reg 应为 <{addr:#x} {size:#x}>，实际 {cells}")
-        ok(f"DTB: {label} 分区 = {addr:#x}/{size:#x}（最大视图，兼容任意布局）")
+        ok(f"DTB: {label} = {addr:#x}/{size:#x}（布局宽度正确）")
 
     # --- 一致性修复确实编进镜像（不依赖本机 env / 本机闪存状态）---
     for s in (b"httpd: rebuilding UBI",
-              b"refusing to rebuild (partition too small)",
+              b"refusing to rebuild (layout mismatch)",
               b"aligned FDT partition", b"restored U-Boot env"):
         if s not in ubin_bytes:
             fail(f"u-boot.bin 缺少 {s!r}（UBI 分区一致性修复未编进镜像）")
@@ -150,19 +151,19 @@ def check_elf_and_payload(args):
     rec = open("net/lwip/httpd_recovery.c", encoding="utf-8").read()
     # 注意：该 printf 在 C 源码里被拆成多个字符串字面量，编译后才会拼成
     # 完整句子；这里只校验独立存在的片段（完整句子已在 u-boot.bin 校验过）。
-    for needle in ("0x1b700000ULL", "(partition too small)",
+    for needle in ("0x1b700000ULL", "(layout mismatch)",
                    "env_save()", "restored U-Boot env"):
         if needle not in rec:
             fail(f"httpd_recovery.c 缺少 {needle}")
-    ok("httpd_recovery.c: layout 尺寸 / 通用硬校验 / env 恢复齐全")
+    ok("httpd_recovery.c: layout 尺寸 / 严格硬校验 / env 恢复齐全")
 
     rfb = open("board/airoha/an7581/an7581_rfb.c", encoding="utf-8").read()
     for needle in ("xr1710g_fixup_fdt_ubi_parts",
-                   'get_mtd_device_nm("ubi")',
-                   "size[0] = (u32)mtd->size"):
+                   "0x1d9c0000ULL", "0x1f700000ULL",
+                   "xr1710g_active_ubi_layout->size"):
         if needle not in rfb:
             fail(f"an7581_rfb.c 缺少 {needle}")
-    ok("an7581_rfb.c: 内核 DTB fixup 按运行时 MTD 尺寸对齐（未写死布局）")
+    ok("an7581_rfb.c: 内核 DTB fixup 按检测到的 UBI 布局宽度对齐")
 
     # --- fsdata: 文件名终止符与 HTTP 头偏移 ---
     # fs_open() 用 strcmp(name, f->name)，name 必须 NUL 终止；而 file->data
