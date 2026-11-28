@@ -197,7 +197,7 @@ CI 重编译产物与该 slot 仅差 8 字节，差异为 U-Boot 自动嵌入的
 ## 参考
 
 - <https://github.com/YYH2913/http-uboot> （上游，release `xr1710g_261102`）
-- <https://github.com/hurrian/openwrt-w1700k/commit/98c3dd6> （W1700K chainloader）
+- <https://github.com/hurrian/openwrt-w1700k/commit/98c3dd6b4741deca6ad2db9b5c5e40fb4b60b695> （W1700K chainloader）
 - <https://github.com/ZqinKing/immortalwrt/commit/412f001> （W1701K DTS，硬件定义来源）
 - <https://forum.openwrt.org/t/quantum-fiber-w1701k-support/239692/23>
 - <https://forum.openwrt.org/t/brightspeed-xr1710g-same-device-as-the-w1700k/247242/43>
