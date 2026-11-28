@@ -75,6 +75,14 @@ def check_elf_and_payload(args):
         fail("payload 头 BSS 偏移与 ELF 符号不一致")
     ok(f"payload 头 BSS 偏移与 ELF 一致: {h_bss_start:#x}/{h_bss_end:#x}")
 
+    # --- W1701K 驱动修复确实编进镜像 ---
+    # 这条字符串来自 airoha_eth.c 的 probe() 提示；只有新驱动参与编译才会出现。
+    ubin_bytes = open(args.ubin, "rb").read()
+    if b"airoha: W1701K keep-first-stage-link" not in ubin_bytes:
+        fail("u-boot.bin 缺少 W1701K keep-first-stage-link 驱动字符串"
+             "（airoha_eth.c 改动未编进镜像）")
+    ok("u-boot.bin: 含 W1701K keep-first-stage-link 驱动")
+
     # --- DTB ---
     dts = subprocess.check_output(
         [args.dtc, "-I", "dtb", "-O", "dts", "-q", args.dtb], text=True
@@ -108,6 +116,11 @@ def check_elf_and_payload(args):
         if "2500base-x" not in body:
             fail(f"DTB: {n} phy-mode 不是 2500base-x")
         ok(f"DTB: {n} 无 pcs / 有 phy-handle / 2500base-x")
+
+    if "airoha,keep-first-stage-link" not in dts:
+        fail("DTB: &eth 缺少 airoha,keep-first-stage-link"
+             "（w1701k-u-boot.dtsi 改动未进 DTB，驱动不会进入 2.5G 模式）")
+    ok("DTB: &eth 带 airoha,keep-first-stage-link")
 
     print("ALL BUILD CHECKS PASSED")
 

@@ -1,9 +1,9 @@
 diff --git a/arch/arm/dts/w1701k-u-boot.dtsi b/arch/arm/dts/w1701k-u-boot.dtsi
 new file mode 100644
-index 00000000..2d3d0859
+index 00000000..415c921a
 --- /dev/null
 +++ b/arch/arm/dts/w1701k-u-boot.dtsi
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,86 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +
 +#include "an7581-u-boot.dtsi"
@@ -37,12 +37,18 @@ index 00000000..2d3d0859
 +	airoha,phy-poll-end = <16>;
 +};
 +
-+/* W1701K 双 2.5G 口：gdm2=WAN(phy15), gdm4=LAN(phy14)，走 switch 内部 MDIO。
-+ * 这些 label 由 an7581-u-boot.dtsi 定义，故必须放在 include 之后。 */
-+/* W1701K 没有 XR1710G 的 RTL8261 10G PHY / PON PCS。
-+ * an7581-u-boot.dtsi 给 gdm2/gdm4 预置了 pcs = <&pon_pcs>/<&eth_pcs>，
-+ * 驱动检测到 pcs 就走 10G PCS 路径（gdm4_rx=0），必须删掉，
-+ * 强制走 switch 内部 MDIO 的 phy15/phy14 (2.5G)。 */
++/*
++ * W1701K 双 2.5G 口：gdm2=WAN(phy15), gdm4=LAN(phy14)，走 switch 内部 MDIO。
++ * 这些 label 由 an7581-u-boot.dtsi 定义，故必须放在 include 之后。
++ *
++ * NOTE: airoha_eth.c in this tree does NOT parse phy-handle / phy-mode / pcs
++ * from the DTS at all - its whole recovery datapath is hard-coded for the
++ * XR1710G (1G switch ports + 10G RTL8261/USXGMII GDM4).  Removing the `pcs`
++ * properties below only keeps the DT self-consistent; the real fix is the
++ * `airoha,keep-first-stage-link` switch on &eth, which makes U-Boot skip the
++ * destructive 10G SerDes/PCS re-training and keeps the first-stage loader's
++ * EN8811H HSGMII_2.5 link.  See drivers/net/airoha_eth.c.
++ */
 +&gdm2 {
 +	/delete-property/ pcs;
 +	status = "okay";
@@ -57,6 +63,16 @@ index 00000000..2d3d0859
 +	phy-handle = <&phy14>;
 +	phy-mode = "2500base-x";
 +	openwrt,netdev-name = "lan";
++};
++
++/*
++ * The stock first-stage loader already initialised both Airoha EN8811H PHYs
++ * in HSGMII_2.5 mode (MD32 firmware + CDR/polarity calibration).  Tell the
++ * recovery U-Boot to keep that link instead of re-training the SerDes to the
++ * XR1710G 10G USXGMII mode.
++ */
++&eth {
++	airoha,keep-first-stage-link;
 +};
 +
 +&mdio {
@@ -214,6 +230,277 @@ index 00000000..0c9d16b4
 +# CONFIG_TOOLS_KWBIMAGE is not set
 +# CONFIG_TOOLS_LIBCRYPTO is not set
 +# CONFIG_TOOLS_FIT_SIGNATURE is not set
+diff --git a/drivers/net/airoha_eth.c b/drivers/net/airoha_eth.c
+index d9aedca1..f62dd31c 100644
+--- a/drivers/net/airoha_eth.c
++++ b/drivers/net/airoha_eth.c
+@@ -1619,10 +1619,63 @@ static void airoha_fe_crsn_qsel_init(struct airoha_eth *eth)
+ 				 CDM_CRSN_QSEL_Q0));
+ }
+ 
++/*
++ * W1701K (Gemtek, dual 2.5GbE Airoha EN8811H) is NOT a 10G design.
++ *
++ * The stock first-stage loader already brings up both EN8811H PHYs in
++ * HSGMII_2.5 mode: it loads the MD32 firmware, calibrates CDR/polarity and
++ * leaves a live link ("EN8811H initialize OK", "HSGMII_2.5 exit").  This
++ * U-Boot is a chainloaded *second* stage, so re-running the XR1710G 10G
++ * bring-up here is destructive:
++ *
++ *   - airoha_hw_init() forces SCU_SSR3/SCU_WAN_CONF to USXGMII and calls
++ *     airoha_eth_gdm4_pcs_init(), which retrains the SerDes to 10G;
++ *   - recovery helpers then probe RTL8261 (PHY 5/8/9/10) and restart
++ *     in-band autonegotiation.
++ *
++ * On real hardware that yields gdm4_tx_ok > 0 with gdm4_rx == 0: TX frames
++ * leave the Frame Engine, but the 2.5G link has been replaced by a 10G
++ * USXGMII configuration the EN8811H cannot speak, so nothing comes back.
++ *
++ * In "keep first stage link" mode we skip only those destructive steps and
++ * keep everything U-Boot needs for its own MAC/QDMA/switch datapath.  The
++ * mode is selected by the W1701K DTS property and can be overridden from
++ * the environment for field testing without reflashing:
++ *   recovery_keep_link=0|off  -> legacy XR1710G path (for comparison)
++ *   recovery_keep_link=1|on   -> force enable
++ *   recovery_fport=2|wan     -> use GDM2/WAN instead of GDM4/LAN
++ */
++static bool airoha_keep_first_stage_link;
++
++static bool airoha_recovery_2p5g_mode(void)
++{
++	const char *env = env_get("recovery_keep_link");
++
++	if (env)
++		return !(!strcmp(env, "0") || !strcmp(env, "off") ||
++			 !strcmp(env, "false") || !strcmp(env, "disable"));
++
++	return airoha_keep_first_stage_link;
++}
++
++static u8 airoha_recovery_2p5g_fport(void)
++{
++	const char *env = env_get("recovery_fport");
++
++	if (env && (!strcmp(env, "2") || !strcmp(env, "wan")))
++		return 2;
++
++	/* GDM4 / LAN / phy14 is the default recovery port. */
++	return 4;
++}
++
+ static bool airoha_recovery_port_is_10g(void)
+ {
+ 	const char *port = env_get("recovery_port");
+ 
++	if (airoha_recovery_2p5g_mode())
++		return false;
++
+ 	return port && (!strcmp(port, "4") || !strcmp(port, "10g") ||
+ 			!strcmp(port, "lan1"));
+ }
+@@ -1639,12 +1692,20 @@ static bool airoha_recovery_dual_service_enabled(void)
+ {
+ 	const char *port = env_get("recovery_port");
+ 
++	/* W1701K: no 10G port exists, never speculatively mirror to fport 4. */
++	if (airoha_recovery_2p5g_mode())
++		return false;
++
+ 	return !port || !*port || !strcmp(port, "auto") ||
+ 	       !strcmp(port, "both") || !strcmp(port, "dual");
+ }
+ 
+ static bool airoha_recovery_accept_gdm4_rx(void)
+ {
++	/* W1701K has no 10G RX path; keep all traffic on the 2.5G ports. */
++	if (airoha_recovery_2p5g_mode())
++		return false;
++
+ 	return airoha_recovery_port_is_10g() ||
+ 	       airoha_recovery_dual_service_enabled();
+ }
+@@ -2967,6 +3028,10 @@ static void airoha_eth_gdm4_sync_rtl8261(struct airoha_eth *eth)
+ 	u16 speed = RTL8261_PHY_SPEED_10000M;
+ 	int ret;
+ 
++	/* W1701K: no RTL8261 10G PHY exists; never retrain the SerDes. */
++	if (airoha_recovery_2p5g_mode())
++		return;
++
+ 	if (!eth->rtl8261_init_done || !eth->mdio_dev)
+ 		return;
+ 
+@@ -3969,6 +4034,10 @@ static int airoha_eth_gdm4_rxlock_workaround(struct airoha_eth *eth)
+ {
+ 	u32 val;
+ 
++	/* W1701K: the USXGMII PCS is not in use; leave the 2.5G link alone. */
++	if (airoha_recovery_2p5g_mode())
++		return 0;
++
+ 	if (!eth->eth_pcs_usxgmii || !eth->eth_pcs_xfi_pma)
+ 		return 0;
+ 
+@@ -3990,6 +4059,14 @@ static int airoha_forced_tx_fport(struct airoha_eth *eth)
+ 	const char *port;
+ 	bool need_gdm4_bringup;
+ 
++	/*
++	 * W1701K: the first-stage loader already owns the HSGMII_2.5 link.
++	 * Return the single 2.5G port without touching the 10G PCS / RTL8261
++	 * autonegotiation path (that would retrain the SerDes to USXGMII).
++	 */
++	if (airoha_recovery_2p5g_mode())
++		return airoha_recovery_2p5g_fport();
++
+ 	port = env_get("recovery_port");
+ 	if (!port || !*port || !strcmp(port, "auto"))
+ 		return 0;
+@@ -4057,6 +4134,10 @@ static bool airoha_recovery_gdm4_candidate(struct airoha_eth *eth)
+ 
+ static void airoha_gdm4_ensure_ready(struct airoha_eth *eth)
+ {
++	/* W1701K: no 10G bring-up; the first-stage HSGMII_2.5 link is live. */
++	if (airoha_recovery_2p5g_mode())
++		return;
++
+ 	airoha_eth_gdm4_apply_runtime_phy_cfg(eth);
+ 
+ 	if (!eth->gdm4_link_up || !airoha_usxgmii_link_up(eth) ||
+@@ -4071,6 +4152,18 @@ static void airoha_gdm4_ensure_ready(struct airoha_eth *eth)
+ 
+ static void airoha_gdm4_recovery_prime(struct airoha_eth *eth)
+ {
++	/*
++	 * W1701K: still program the FE GDM4->PPE->CDM forwarding path (pure
++	 * digital datapath), but never probe the 10G PCS / RTL8261 or set the
++	 * default egress to the XR1710G-only 1G switch port.
++	 */
++	if (airoha_recovery_2p5g_mode()) {
++		airoha_recovery_set_default_fport(eth,
++						 airoha_recovery_2p5g_fport());
++		airoha_gdm4_update_cpu_path(eth);
++		return;
++	}
++
+ 	if (!airoha_recovery_accept_gdm4_rx())
+ 		return;
+ 
+@@ -5048,7 +5141,15 @@ static int airoha_hw_init(struct udevice *dev, struct airoha_eth *eth)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (eth->scu_regmap) {
++	/*
++	 * W1701K: SCU_SSR3/SCU_WAN_CONF select the *analog* XSI SerDes mode.
++	 * The first-stage loader has already set these for HSGMII_2.5 and
++	 * trained the EN8811H.  Forcing USXGMII (10G) here breaks the link
++	 * (TX works, RX stays at zero), so leave the registers untouched.
++	 * The FE/PDMA/QDMA/HSI resets below are U-Boot's own digital MAC/DMA
++	 * bring-up and are still required, so they are kept.
++	 */
++	if (eth->scu_regmap && !airoha_recovery_2p5g_mode()) {
+ 		regmap_update_bits(eth->scu_regmap, SCU_SSR3, SCU_ETH_XSI_SEL,
+ 				   SCU_ETH_XSI_USXGMII);
+ 		regmap_update_bits(eth->scu_regmap, SCU_WAN_CONF, SCU_WAN_SEL,
+@@ -5073,7 +5174,13 @@ static int airoha_hw_init(struct udevice *dev, struct airoha_eth *eth)
+ 			return ret;
+ 	}
+ 
+-	airoha_eth_gdm4_pcs_init(eth);
++	/*
++	 * gdm4_pcs_init() re-programs the 10G USXGMII PCS/PMA, restarts
++	 * in-band autonegotiation and performs CDR resets.  On W1701K there is
++	 * no 10G PCS at all: skip it and keep the first-stage HSGMII_2.5 link.
++	 */
++	if (!airoha_recovery_2p5g_mode())
++		airoha_eth_gdm4_pcs_init(eth);
+ 
+ 	ret = airoha_fe_init(eth);
+ 	if (ret)
+@@ -5181,6 +5288,21 @@ static int airoha_eth_probe(struct udevice *dev)
+ 	struct regmap *scu_regmap;
+ 	int i, ret;
+ 
++	/*
++	 * W1701K is a dual 2.5GbE EN8811H design; the stock first-stage loader
++	 * already trained the HSGMII_2.5 SerDes and loaded the MD32 firmware.
++	 * Select the "keep first stage link" recovery mode from the DTS, with
++	 * the machine compatible as a fallback in case the property is lost.
++	 */
++	airoha_keep_first_stage_link =
++		ofnode_read_bool(dev_ofnode(dev), "airoha,keep-first-stage-link") ||
++		of_machine_is_compatible("gemtek,w1701k") ||
++		of_machine_is_compatible("gemtek,w1701k-ubi");
++
++	if (airoha_recovery_2p5g_mode())
++		printf("airoha: W1701K keep-first-stage-link (HSGMII_2.5), "
++		       "recovery fport=%u\n", airoha_recovery_2p5g_fport());
++
+ 	scu_regmap = airoha_get_scu_regmap();
+ 	if (IS_ERR(scu_regmap))
+ 		return PTR_ERR(scu_regmap);
+@@ -5272,8 +5394,12 @@ static int airoha_eth_init(struct udevice *dev)
+ 	airoha_recovery_runtime_reset(eth);
+ 	airoha_switch_recovery_quiesce(eth);
+ 	airoha_fe_recovery_runtime_stop(eth);
+-	airoha_rtl8261_recovery_init(dev, eth);
+-	airoha_recovery_lan_phy_set_power(eth, false);
++
++	if (!airoha_recovery_2p5g_mode()) {
++		airoha_rtl8261_recovery_init(dev, eth);
++		/* Hard-codes RTL8261 PHY 9/10; W1701K uses EN8811H 14/15. */
++		airoha_recovery_lan_phy_set_power(eth, false);
++	}
+ 
+ 	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
+ 		struct airoha_qdma *qdma = &eth->qdma[i];
+@@ -5313,7 +5439,14 @@ static int airoha_eth_init(struct udevice *dev)
+ 		airoha_qdma_sync_rx_head(qdma, q, qid);
+ 	}
+ 
+-	airoha_recovery_lan_phy_set_power(eth, true);
++	/*
++	 * W1701K: do not power-cycle the LAN PHYs (first-stage loader already
++	 * loaded the EN8811H MD32 firmware).  The prime helper has a clean
++	 * 2.5G branch that only sets the default egress port and the FE
++	 * forwarding path, so it is safe to call in both modes.
++	 */
++	if (!airoha_recovery_2p5g_mode())
++		airoha_recovery_lan_phy_set_power(eth, true);
+ 	airoha_switch_recovery_runtime_init(eth);
+ 	airoha_gdm4_recovery_prime(eth);
+ 
+@@ -5339,7 +5472,8 @@ static void airoha_eth_stop(struct udevice *dev)
+ 		airoha_qdma_stop_dma(qdma);
+ 	}
+ 
+-	airoha_recovery_lan_phy_set_power(eth, false);
++	if (!airoha_recovery_2p5g_mode())
++		airoha_recovery_lan_phy_set_power(eth, false);
+ 	airoha_recovery_runtime_reset(eth);
+ }
+ 
+@@ -5645,9 +5779,18 @@ static int airoha_eth_recv_qdma(struct airoha_eth *eth, struct airoha_qdma *qdma
+ 	 * GDM4 traffic arriving with SPORT 0x18 and this bit set,
+ 	 * so keep those frames visible to the network stack instead
+ 	 * of dropping them unconditionally in U-Boot.
++	 *
++	 * W1701K: EN7581 reports the 2.5G LAN port (GDM4) as the same
++	 * HSGMII_LAN SPORT 0x18, but airoha_recovery_accept_gdm4_rx() is
++	 * deliberately false in keep-first-stage-link mode (there is no
++	 * 10G port at all).  Without the extra 2.5G exception every frame
++	 * carrying the DROP bit would be discarded here, so ARP/DHCP/HTTP
++	 * would never reach the recovery server even with a live link.
+ 	 */
+ 	if ((desc_ctrl & QDMA_DESC_DROP_MASK) &&
+-	    !(airoha_recovery_accept_gdm4_rx() && sport == 0x18)) {
++	    !(sport == HSGMII_LAN_7581_ETH_SRCPORT &&
++	      (airoha_recovery_accept_gdm4_rx() ||
++	       airoha_recovery_2p5g_mode()))) {
+ 		airoha_qdma_recycle_rx_desc(qdma, q, qid);
+ 		return -EAGAIN;
+ 	}
 diff --git a/dts/upstream/src/arm64/airoha/w1701k.dts b/dts/upstream/src/arm64/airoha/w1701k.dts
 new file mode 100644
 index 00000000..eff30d57
