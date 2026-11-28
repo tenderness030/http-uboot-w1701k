@@ -148,7 +148,9 @@ def check_elf_and_payload(args):
     ok("u-boot.bin: 含 UBI 尺寸校验 / 内核 DTB fixup / env 恢复")
 
     rec = open("net/lwip/httpd_recovery.c", encoding="utf-8").read()
-    for needle in ("0x1b700000ULL", "refusing to rebuild (partition too small)",
+    # 注意：该 printf 在 C 源码里被拆成多个字符串字面量，编译后才会拼成
+    # 完整句子；这里只校验独立存在的片段（完整句子已在 u-boot.bin 校验过）。
+    for needle in ("0x1b700000ULL", "(partition too small)",
                    "env_save()", "restored U-Boot env"):
         if needle not in rec:
             fail(f"httpd_recovery.c 缺少 {needle}")
