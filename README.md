@@ -9,12 +9,11 @@
 把基于 U-Boot、带 Web 恢复界面的 bootloader 移植到
 Q Fiber / Gemtek **W1701K**（Airoha AN7581，双 2.5GbE，512 MiB SPI-NAND）。移植完成后具备：
 
-- 断电/按键进入 `http://192.168.255.1` Web 恢复界面，内置 DHCP server，PC 接网线自动获址；
+- 开机时长按reset进入 `http://192.168.255.1` Web 恢复界面，内置 DHCP server，PC 接网线自动获址；
 - 上传固件写 `ubi:fit`，支持 **UBI 2.0 / 1.5 / 1.0** 三种布局校验，布局错配在**擦写之前**拒绝；
 - `http://192.168.255.1/backup.html` 只读备份整片 512 MiB SPI-NAND 数据区或单个 MTD 分区；
 - HTTP 上传 U-Boot chainloader（`/upload/uboot`），非法镜像被 magic 校验拒绝且不擦写 flash；
-- `w1701k-chainloader-slot.bin` 写入 `0x600000` chainloader 分区即可；。
-- 开机时长按reset可进入http-uboot页面。
+- `w1701k-chainloader-slot.bin` 写入 `0x600000` chainloader 分区即可。
 
 ## 依据
 
