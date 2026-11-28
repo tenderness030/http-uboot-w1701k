@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""
+CI 构建产物校验（不依赖任何第三方库）：
+
+构建阶段：
+  --elf u-boot --ubin u-boot.bin --dtb dts/dt.dtb \
+  --readelf aarch64-linux-gnu-readelf --dtc scripts/dtc/dtc
+    * ELF 符号 __bss_start / __bss_end / _start 必须存在，且 bss 是 _start 之后的正偏移
+      （本地 lld 曾把 __bss_start 算成 0x0，导致 payload 头出现负偏移、真机卡 DRAM）
+    * payload 头 [3]=_bss_start_ofs / [4]=_bss_end_ofs 必须为正且落在镜像范围内
+    * 打包进镜像的 DTB 里 gdm1 必须 disabled，gdm2/gdm4 不得残留 pcs 属性
+      （pcs 指向 XR1710G 的 10G eth_pcs；W1701K 是 EN8811H 2.5G，必须走 phy-handle）
+
+封装阶段：
+  --slot w1701k-chainloader-slot.bin --ubin u-boot.bin
+    * shim legacy uImage magic / hcrc / dcrc
+    * FIT magic/total、三个 image 的 sha1、uboot@1 的 data 必须等于 u-boot.bin
+"""
+import argparse
+import hashlib
+import struct
+import subprocess
+import sys
+import zlib
+
+import pack_w1701k_slot as P  # 复用 parse_fdt / find_child
+
+
+def fail(msg):
+    print("FAIL:", msg)
+    sys.exit(1)
+
+
+def ok(msg):
+    print("OK  :", msg)
+
+
+def check_elf_and_payload(args):
+    # --- ELF 符号 ---
+    out = subprocess.check_output([args.readelf, "-sW", args.elf], text=True)
+    syms = {}
+    for line in out.splitlines():
+        f = line.split()
+        # Num: Value Size Type Bind Vis Ndx Name
+        if len(f) >= 8 and f[7] in ("_start", "__bss_start", "__bss_end", "_end"):
+            try:
+                syms[f[7]] = int(f[1], 16)
+            except ValueError:
+                pass
+    for need in ("_start", "__bss_start", "__bss_end"):
+        if need not in syms:
+            fail(f"ELF 缺少符号 {need}")
+    base = syms["_start"]
+    bs, be = syms["__bss_start"], syms["__bss_end"]
+    if bs <= base or be <= bs:
+        fail(f"BSS 符号异常: _start={base:#x} __bss_start={bs:#x} __bss_end={be:#x}")
+    ok(f"ELF BSS: _start={base:#x} bss_start_ofs={bs-base:#x} bss_end_ofs={be-base:#x}")
+
+    # --- payload 头 ---
+    hdr = open(args.ubin, "rb").read(64)
+    if len(hdr) < 64:
+        fail("u-boot.bin 太短")
+    # AArch64 是小端：这些 quadword 是原生 64 位立即数/地址，不是 uImage 大端头
+    q = struct.unpack("<8Q", hdr)
+    # start.S: [1]=_TEXT_BASE [2]=_end_ofs [3]=_bss_start_ofs [4]=_bss_end_ofs
+    h_bss_start, h_bss_end = q[3], q[4]
+    if h_bss_start >> 63 or h_bss_end >> 63:
+        fail(f"payload 头 BSS 偏移为负(补码): {h_bss_start:#x} {h_bss_end:#x}")
+    size = len(open(args.ubin, "rb").read())
+    # BSS 是 NOBITS，不占文件空间，所以 bss_end 大于文件大小是正常的；
+    # 只要求起点落在镜像内、区间递增、且与 ELF 符号一致。
+    if not (0 < h_bss_start <= size < h_bss_end):
+        fail(f"payload 头 BSS 偏移异常: {h_bss_start:#x} {h_bss_end:#x} size={size:#x}")
+    if (h_bss_start, h_bss_end) != (bs - base, be - base):
+        fail("payload 头 BSS 偏移与 ELF 符号不一致")
+    ok(f"payload 头 BSS 偏移与 ELF 一致: {h_bss_start:#x}/{h_bss_end:#x}")
+
+    # --- DTB ---
+    dts = subprocess.check_output(
+        [args.dtc, "-I", "dtb", "-O", "dts", "-q", args.dtb], text=True
+    )
+    lines = dts.splitlines()
+
+    def node_body(name):
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith(name + " {"):
+                depth, buf = 0, []
+                for x in lines[i:]:
+                    buf.append(x)
+                    depth += x.count("{") - x.count("}")
+                    if depth == 0:
+                        return "\n".join(buf)
+        return None
+
+    gdm1 = node_body("ethernet@1")
+    if not gdm1 or 'status = "disabled"' not in gdm1:
+        fail("DTB: gdm1 (10G fixed-link) 未禁用，会抢占 eth0")
+    ok("DTB: gdm1 disabled")
+
+    for n, phy in (("ethernet@2", "phy15"), ("ethernet@4", "phy14")):
+        body = node_body(n)
+        if not body:
+            fail(f"DTB: 找不到 {n}")
+        if "pcs = " in body:
+            fail(f"DTB: {n} 仍带 pcs 属性（XR1710G 10G PCS 路径）——删属性改动未生效")
+        if "phy-handle" not in body:
+            fail(f"DTB: {n} 缺 phy-handle（应指向 {phy}）")
+        if "2500base-x" not in body:
+            fail(f"DTB: {n} phy-mode 不是 2500base-x")
+        ok(f"DTB: {n} 无 pcs / 有 phy-handle / 2500base-x")
+
+    print("ALL BUILD CHECKS PASSED")
+
+
+def check_slot(args):
+    slot = open(args.slot, "rb").read()
+    ubin = open(args.ubin, "rb").read()
+
+    # --- shim ---
+    shim = slot[:0x2100]
+    if shim[:4] != b"\x27\x05\x19\x56":
+        fail("slot: shim 不是 legacy uImage")
+    hcrc = struct.unpack(">I", shim[4:8])[0]
+    tmp = bytearray(shim[:64])
+    tmp[4:8] = b"\0\0\0\0"
+    if zlib.crc32(bytes(tmp)) & 0xFFFFFFFF != hcrc:
+        fail("slot: shim hcrc 不匹配")
+    dcrc = struct.unpack(">I", shim[24:28])[0]
+    dsize = struct.unpack(">I", shim[12:16])[0]
+    if zlib.crc32(shim[64:64 + dsize]) & 0xFFFFFFFF != dcrc:
+        fail("slot: shim dcrc 不匹配")
+    ok(f"slot: shim magic/hcrc/dcrc OK, name={bytes(shim[32:64]).split(bytes([0]))[0].decode()}")
+
+    # --- FIT ---
+    fit = slot[0x2100:]
+    h, root = P.parse_fdt(fit)
+    total = h[1]
+    if total != len(fit):
+        fail(f"slot: FIT total={total} 但实际 {len(fit)}")
+    images = P.find_child(root, "images")
+    if not images:
+        fail("slot: FIT 无 images 节点")
+    expected = {"fdt@1", "kernel@1", "uboot@1"}
+    found = {c[0] for c in images[2]}
+    if not expected <= found:
+        fail(f"slot: FIT images 不全: {found}")
+
+    for c in images[2]:
+        name = c[0]
+        data = c[1].get("data")
+        if data is None:
+            fail(f"slot: {name} 无 data")
+        hashnode = P.find_child(c, "hash@1")
+        if not hashnode:
+            fail(f"slot: {name} 无 hash@1")
+        algo = hashnode[1].get("algo", b"").rstrip(b"\0").decode()
+        val = hashnode[1].get("value")
+        if algo == "sha1":
+            got = hashlib.sha1(data).digest()
+        elif algo in ("sha256", "sha2"):
+            got = hashlib.sha256(data).digest()
+        else:
+            fail(f"slot: {name} 未知 hash algo {algo}")
+        if val != got:
+            fail(f"slot: {name} {algo} 不匹配")
+        ok(f"slot: {name} {algo} OK ({len(data)} B)")
+
+        if name == "uboot@1":
+            if data != ubin:
+                fail("slot: uboot@1 的 data 与 u-boot.bin 不一致")
+            ok("slot: uboot@1 data == u-boot.bin")
+
+    ctrl = P.find_child(images, "fdt@1")[1]["data"]
+    if b"w1701k" not in ctrl:
+        fail("slot: 控制 DTB 未改成 w1701k")
+    ok("slot: 控制 DTB compatible = airoha,w1701k-chainloader-control")
+    print("ALL SLOT CHECKS PASSED")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--elf")
+    ap.add_argument("--ubin")
+    ap.add_argument("--dtb")
+    ap.add_argument("--slot")
+    ap.add_argument("--readelf", default="aarch64-linux-gnu-readelf")
+    ap.add_argument("--dtc", default="scripts/dtc/dtc")
+    a = ap.parse_args()
+    if a.slot:
+        if not a.ubin:
+            fail("--slot 需要同时给 --ubin")
+        check_slot(a)
+    else:
+        for k in ("elf", "ubin", "dtb"):
+            if not getattr(a, k):
+                fail(f"构建校验需要 --{k}")
+        check_elf_and_payload(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,95 @@
+name: Build W1701K HTTP-Recovery U-Boot
+
+# GitHub Actions 用原生 GNU aarch64 工具链编译，绕开本地 MSYS2 的所有问题：
+#   - GNU ld 原生支持 .bss ADDR(.rela.dyn) (OVERLAY)，不需要改链接脚本
+#   - make 的依赖追踪(fixdep)完整，DTS 改动会正确触发 DTB 重新生成
+#   - 不需要 wrapper / 集成汇编器 hack / symlink 降级 / check-local-export no-op
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: 'optional build note'
+        required: false
+        default: ''
+  push:
+    branches:
+      - 'w1701k-ci'
+      - 'master'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout (pristine upstream tree + ci/ assets)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Apply the W1701K port patch (business files only)
+        run: |
+          if [ ! -f configs/w1701k_defconfig ]; then
+            echo "Applying ci/w1701k-port-clean.patch ..."
+            git apply --whitespace=nowarn ci/w1701k-port-clean.patch
+          else
+            echo "W1701K sources already present, skipping patch."
+          fi
+          ls -l configs/w1701k_defconfig \
+                dts/upstream/src/arm64/airoha/w1701k.dts \
+                arch/arm/dts/w1701k-u-boot.dtsi \
+                board/airoha/an7581/w1701k.env
+
+      - name: Install toolchain and host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc make bison flex libssl-dev python3 python3-pip \
+            device-tree-compiler swig xxd file
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Configure
+        run: |
+          make CROSS_COMPILE=aarch64-linux-gnu- w1701k_defconfig
+          grep -E 'DEFAULT_DEVICE_TREE|OF_UPSTREAM|NET_LWIP|HTTPD_RECOVERY|TOOLS_LIBCRYPTO' .config || true
+
+      - name: Build
+        run: |
+          make -j"$(nproc)" CROSS_COMPILE=aarch64-linux-gnu- \
+            2>&1 | tee build.log
+          echo "--- tail ---"
+          tail -25 build.log
+
+      - name: Verify build artefacts (BSS symbols, DTB, payload header)
+        run: |
+          python3 ci/verify_build.py \
+            --elf u-boot \
+            --ubin u-boot.bin \
+            --dtb dts/dt.dtb \
+            --readelf aarch64-linux-gnu-readelf \
+            --dtc scripts/dtc/dtc
+
+      - name: Pack the chainloader slot image
+        run: |
+          python3 ci/pack_w1701k_slot.py \
+            ci/xr1710g-chainloader-slot.bin \
+            u-boot.bin \
+            w1701k-chainloader-slot.bin
+          python3 ci/verify_build.py --slot w1701k-chainloader-slot.bin --ubin u-boot.bin
+          md5sum w1701k-chainloader-slot.bin u-boot.bin
+
+      - name: Upload artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: w1701k-http-uboot
+          path: |
+            w1701k-chainloader-slot.bin
+            u-boot.bin
+            u-boot.img
+            u-boot.dtb
+            dts/dt.dtb
+            build.log
+          if-no-files-found: error
