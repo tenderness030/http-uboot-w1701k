@@ -18,6 +18,7 @@ CI 构建产物校验（不依赖任何第三方库）：
 """
 import argparse
 import hashlib
+import re
 import struct
 import subprocess
 import sys
@@ -121,6 +122,33 @@ def check_elf_and_payload(args):
         fail("DTB: &eth 缺少 airoha,keep-first-stage-link"
              "（w1701k-u-boot.dtsi 改动未进 DTB，驱动不会进入 2.5G 模式）")
     ok("DTB: &eth 带 airoha,keep-first-stage-link")
+
+    # --- fsdata: 文件名终止符与 HTTP 头偏移 ---
+    # fs_open() 用 strcmp(name, f->name)，name 必须 NUL 终止；而 file->data
+    # 被直接当作 HTTP 响应发送，data 必须刚好指向 "HTTP/1.0 ..."。
+    # 曾经数组是 "文件名 + NUL + HTTP头" 但 struct 只跳过文件名长度，
+    # 导致每个响应前面多出 1~2 个 0x00，浏览器/.NET/curl 全部拒绝解析，
+    # 且 backup.html 因 name 无终止符直接 404。
+    fs_path = "lib/lwip/httpd/fsdata_xr1710g.c"
+    fsrc = open(fs_path, encoding="utf-8", newline="").read()
+    for name, flen in (("data__backup_html", 12),
+                       ("data__fail_html", 10),
+                       ("data__index_html", 11)):
+        if f"{name} + {flen + 1}," not in fsrc:
+            fail(f"fsdata: {name} 的 data 偏移应为 +{flen + 1}（文件名+1个NUL）")
+        if f"sizeof({name}) - {flen + 1}," not in fsrc:
+            fail(f"fsdata: {name} 的 len 应减去 {flen + 1}")
+        m = re.search(
+            r"static const unsigned char FSDATA_ALIGN_PRE " + name +
+            r"\[\] FSDATA_ALIGN_POST = \{\n/\*[^\n]*\*/\n([^\n]+)", fsrc)
+        if not m:
+            fail(f"fsdata: 找不到 {name} 数组首行")
+        head = bytes(int(x, 16) for x in
+                     re.findall(r"0x([0-9a-fA-F]{2})", m.group(1))[: flen + 6])
+        if not (head[:1] == b"/" and head[flen] == 0 and
+                head[flen + 1: flen + 5] == b"HTTP"):
+            fail(f"fsdata: {name} 数组开头不是 文件名+NUL+HTTP 头: {head[:flen+6]!r}")
+        ok(f"fsdata: {name} name 终止符 / HTTP 头偏移 OK")
 
     print("ALL BUILD CHECKS PASSED")
 
