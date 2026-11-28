@@ -186,7 +186,7 @@ Release [`w1701k_261129`](https://github.com/tenderness030/http-uboot-w1701k/rel
 
 CI 重编译产物与该 slot 仅差 8 字节，差异为 U-Boot 自动嵌入的版本串与编译时间戳
 （`gd9c5c43ca933-dirty` vs `ga8a8e51fbaf3`），功能代码完全一致；release 保留经过
-真机全功能测试的 bin。
+真机全功能测试的 w1701k-chainloader-slot.bin 。
 
 ## 回退
 
