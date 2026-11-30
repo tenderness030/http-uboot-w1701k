@@ -18,9 +18,11 @@
 
 | 设备 | 关系 |
 | --- | --- |
-| XR1710G | http-uboot 原生支持。与 W1700K 同配置，仅 10G PHY 从 RTL8261N 变 RTL8261BE、LED 引脚不同 |
+| XR1710G | http-uboot 原生支持。与 W1700K 同为 AN7581、网络与分区布局相同，仅 10G PHY 从 RTL8261N 变 RTL8261BE、LED 引脚不同 |
 | W1700K | hurrian 提供 chainloader DTS/defconfig（commit `98c3dd6`）；板载 **Zigbee / 蓝牙 / GPS** |
 | **W1701K** | 与 W1700K 近亲，但只有两个 2.5G 口（无 10G、无千兆）；gsw_port1-4 禁用、pcie1 空置 |
+
+> 此处「相同」只指 **SoC / 网络 / 分区布局**，用于说明恢复逻辑可复用；**板载外设不在此列**。Zigbee / 蓝牙 / GPS 是 W1700K 的配置，不代表 XR1710G 或 W1701K 也具备——W1701K 本移植不涉及这些外设。
 
 三者 **UBI2 分区布局完全一致**，SoC 同为 AN7581，恢复逻辑通用：
 
