@@ -11,13 +11,22 @@ on:
         description: 'optional build note'
         required: false
         default: ''
+      release_tag:
+        description: 'release tag (default w1701k_YYMMDD, Asia/Shanghai)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'publish a GitHub release with the built assets'
+        type: boolean
+        required: false
+        default: false
   push:
     branches:
       - 'w1701k-ci'
       - 'master'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -112,15 +121,88 @@ jobs:
           python3 ci/verify_build.py --slot w1701k-chainloader-slot.bin --ubin u-boot.bin
           md5sum w1701k-chainloader-slot.bin u-boot.bin
 
+      - name: Build release assets (bare FIT + SHA256SUMS)
+        run: |
+          python3 - <<'PY'
+          slot = open('w1701k-chainloader-slot.bin', 'rb').read()
+          SHIM = 8448  # legacy uImage prefix shim
+          assert slot[:4] == b'\x27\x05\x19\x56', 'bad uImage magic'
+          itb = slot[SHIM:]
+          assert itb[:4] == b'\xd0\x0d\xfe\xed', 'bad FIT magic'
+          open('w1701k-chainloader.itb', 'wb').write(itb)
+          print(f'slot={len(slot)} B, itb={len(itb)} B, shim={SHIM} B')
+          PY
+          sha256sum w1701k-chainloader-slot.bin w1701k-chainloader.itb > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Upload artefacts
         uses: actions/upload-artifact@v4
         with:
           name: w1701k-http-uboot
           path: |
             w1701k-chainloader-slot.bin
+            w1701k-chainloader.itb
+            SHA256SUMS
             u-boot.bin
             u-boot.img
             u-boot.dtb
             dts/dt.dtb
             build.log
           if-no-files-found: error
+
+      - name: Resolve release tag
+        id: tag
+        if: inputs.publish_release
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="w1701k_$(TZ=Asia/Shanghai date +%y%m%d)"
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
+      - name: Publish GitHub release
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.value }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          TITLE="W1701K $(TZ=Asia/Shanghai date +%Y-%m-%d) - HTTP Recovery"
+          sha_slot=$(sha256sum w1701k-chainloader-slot.bin | cut -d' ' -f1)
+          cat > release-notes.md <<EOF
+          ## Changes
+
+          Port of YYH2913/http-uboot (XR1710G) HTTP recovery to Gemtek **W1701K**
+          (Airoha AN7581, dual 2.5GbE, 512 MiB SPI-NAND, UBI 2.0).
+
+          - Web recovery at \`http://192.168.255.1\` with a built-in DHCP server.
+          - Firmware upload to \`ubi:fit\` with UBI 2.0 / 1.5 / 1.0 layout validation;
+            a mismatched layout is rejected before any Flash erase or write.
+          - U-Boot chainloader update through the \`uboot\` upload target.
+          - Flash Backup page at \`http://192.168.255.1/backup.html\`: read-only
+            downloads of the full 512 MiB SPI-NAND data area or a single MTD partition.
+          - Layout-aware rebuild preserves factory EEPROM / MAC data.
+          - Recovery mode serves the LAN 2.5GbE port; both ports work once Linux boots.
+          - HTTP upload of an invalid U-Boot image is rejected without erasing Flash.
+
+          ## SHA-256 — flashable image
+
+          \`$sha_slot\`
+
+          Flash \`w1701k-chainloader-slot.bin\` to the \`0x600000\` chainloader partition.
+          \`w1701k-chainloader.itb\` is the bare chainloader FIT (the slot minus its
+          8448-byte legacy uImage prefix shim), for RAM-only validation.
+          Verify both files with \`SHA256SUMS\`.
+          EOF
+          if [ -n "$NOTE" ]; then
+            printf '\n> %s\n' "$NOTE" >> release-notes.md
+          fi
+          gh release create "$TAG" \
+            w1701k-chainloader-slot.bin \
+            w1701k-chainloader.itb \
+            SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file release-notes.md
+          echo "Published release $TAG"
