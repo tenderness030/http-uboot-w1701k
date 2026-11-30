@@ -63,7 +63,7 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
 - CI：`.github/workflows/build-w1701k.yml`（`workflow_dispatch` / push 触发），编译、打包、`verify_build.py` 校验与 artifact 上传全自动；
 - 本地（可选）：准备 aarch64 交叉工具链后 `make w1701k_defconfig && make -j$(nproc)`，产物 `u-boot.bin` / `u-boot.img` / `u-boot.dtb`。
 
-slot 镜像结构：`slot.bin = shim(8448 B) + chainloader.itb`，由 `ci/pack_w1701k_slot.py` 打包，最终写入 `0x600000`。
+slot 镜像结构：`slot.bin = 8448 B uImage shim + 裸 FIT`，由 `ci/pack_w1701k_slot.py` 打包，最终写入 `0x600000`；裸 FIT 不单独发布。
 
 ## 刷写方式
 
@@ -130,15 +130,13 @@ Release [`w1701k_261201`](https://github.com/tenderness030/http-uboot-w1701k/rel
 | --- | --- |
 | `SHA256SUMS` | 校验清单 |
 | `w1701k-chainloader-slot.bin` | 可刷镜像（uImage shim + FIT），写入 `0x600000` |
-| `w1701k-chainloader.itb` | 裸 FIT（slot 去掉 8448 B shim），供 RAM 验证 |
 
 直链：
 
 - https://github.com/tenderness030/http-uboot-w1701k/releases/download/w1701k_261201/SHA256SUMS
 - https://github.com/tenderness030/http-uboot-w1701k/releases/download/w1701k_261201/w1701k-chainloader-slot.bin
-- https://github.com/tenderness030/http-uboot-w1701k/releases/download/w1701k_261201/w1701k-chainloader.itb
 
-校验：`sha256sum -c SHA256SUMS`
+校验：`sha256sum -c SHA256SUMS`。裸 FIT 为 slot 去掉 8448 B shim，不再单独提供。
 
 ## 已知限制
 
