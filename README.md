@@ -146,9 +146,12 @@ Release [`w1701k_261201`](https://github.com/tenderness030/http-uboot-w1701k/rel
 
 ## 回退
 
-- 从串口 XMODEM 或恢复页 `/upload/uboot` 重新刷入 chainloader 备份即可；
-- 原厂 `ECNT>` TFTP + `flash write` 通道亦可写回 `0x600000`；
-- 刷 chainloader **不影响** `ubi:fit` 卷与已安装的固件系统。
+重新刷入 chainloader 备份即可，方式与「刷写方式」相同：
+
+- **命令行刷写**（XMODEM / TFTPD 二选一）：在一级 U-Boot `ECNT>` 下把备份 slot 载到 RAM `0x81800000`，再 `flash erase` / `flash write` / `cmp.b` 写回 `0x600000`；
+- **HTTP 恢复页**：开机长按 reset 进 `http://192.168.255.1`，`POST /upload/uboot` 上传备份 slot。
+
+刷 chainloader **不影响** `ubi:fit` 卷与已安装的固件系统。
 
 ## 参考
 
