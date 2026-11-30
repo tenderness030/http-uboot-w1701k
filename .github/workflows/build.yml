@@ -198,7 +198,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0  # 需要完整历史 + tags 以生成更新/修复清单
+          fetch-tags: true
 
       - name: Download board artefacts
         uses: actions/download-artifact@v4
@@ -214,6 +215,38 @@ jobs:
           fi
           echo "value=$TAG" >> "$GITHUB_OUTPUT"
           echo "Release tag: $TAG"
+
+      - name: Generate changelog from git history
+        id: changelog
+        run: |
+          # 从上一个 release tag 到当前提交，自动汇总“更新内容 / 修复项目”
+          PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$PREV" ]; then
+            RANGE="$PREV..HEAD"
+            echo "Changelog range: $RANGE (since $PREV)"
+          else
+            RANGE="HEAD"
+            echo "Changelog range: full history (no previous tag)"
+          fi
+          UPDATES=/tmp/changelog-updates.md
+          FIXES=/tmp/changelog-fixes.md
+          : > "$UPDATES"; : > "$FIXES"
+          git log --no-merges --pretty=format:'%s' "$RANGE" | while IFS= read -r subject; do
+            [ -z "$subject" ] && continue
+            low=$(printf '%s' "$subject" | tr '[:upper:]' '[:lower:]')
+            case "$low" in
+              fix:*|fix\(*|bug:*|bug\(*|hotfix:*|revert:*|修复*|修正*)
+                printf -- '- %s\n' "$subject" >> "$FIXES" ;;
+              *)
+                printf -- '- %s\n' "$subject" >> "$UPDATES" ;;
+            esac
+          done
+          sort -u "$UPDATES" -o "$UPDATES"
+          sort -u "$FIXES" -o "$FIXES"
+          [ -s "$UPDATES" ] || printf -- '- 常规固件更新\n' > "$UPDATES"
+          [ -s "$FIXES" ] || printf -- '- 无\n' > "$FIXES"
+          echo "--- 更新内容 ---"; cat "$UPDATES"
+          echo "--- 修复项目 ---"; cat "$FIXES"
 
       - name: Assemble combined release assets
         run: |
@@ -233,13 +266,15 @@ jobs:
           sha_1=$(sha256sum out/w1701k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
           sha_0=$(sha256sum out/w1700k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
           cat > release-notes.md <<EOF
-          ## HTTP recovery U-Boot for AN7581 boards
+          ## 更新内容 / What's New
 
-          Single source tree building both boards. Web recovery at
-          \`http://192.168.255.1\` (built-in DHCP server), firmware upload to
-          \`ubi:fit\` with UBI 2.0 / 1.5 / 1.0 layouts, \`/backup.html\` read-only
-          SPI-NAND backup, \`/upload/uboot\` chainloader update, and a U-Boot
-          shell with \`mtd\`/\`ubi\`/\`saveenv\`.
+          $(cat /tmp/changelog-updates.md)
+
+          ## 修复项目 / Fixes
+
+          $(cat /tmp/changelog-fixes.md)
+
+          ---
 
           ### Images
 
@@ -248,12 +283,7 @@ jobs:
           | W1701K | dual 2.5G LAN | \`w1701k-chainloader-slot.bin\` | hardware-tested | \`$sha_1\` |
           | W1700K | dual 10G (1 WAN + 1 LAN) + dual GbE LAN | \`w1700k-chainloader-slot.bin\` | **NOT hardware-tested** | \`$sha_0\` |
 
-          Flash the matching image to the \`0x600000\` chainloader partition.
-          Verify with \`sha256sum -c SHA256SUMS\`. The bare FIT is the slot minus
-          its 8448-byte uImage prefix shim and is not shipped separately.
-
-          > W1700K build is **NOT hardware-tested** — use at your own risk and
-          > have serial/TFTP rescue ready before flashing.
+          > W1700K build is **NOT hardware-tested** — use at your own risk.
           EOF
           if [ -n "$NOTE" ]; then
             printf '\n> %s\n' "$NOTE" >> release-notes.md
