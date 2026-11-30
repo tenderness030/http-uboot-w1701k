@@ -79,6 +79,8 @@ static bool xr1710g_is_compatible(void)
 	       of_machine_is_compatible("econet,xr1710g-ubi") ||
 	       of_machine_is_compatible("gemtek,xr1710g") ||
 	       of_machine_is_compatible("gemtek,xr1710g-ubi") ||
+	       of_machine_is_compatible("gemtek,w1700k") ||
+	       of_machine_is_compatible("gemtek,w1700k-ubi") ||
 	       of_machine_is_compatible("gemtek,w1701k") ||
 	       of_machine_is_compatible("gemtek,w1701k-ubi");
 }

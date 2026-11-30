@@ -1,0 +1,268 @@
+name: Build W1701K / W1700K HTTP-Recovery U-Boot
+
+# 单一源码树，按 defconfig 分别编译两块 AN7581 板：
+#   - W1701K：双 2.5G LAN（EN8811H 内部 PHY 14/15）——已实机验证
+#   - W1700K：双 10G（1 WAN + 1 LAN，RTL8261 @ MDIO 5/8）+ 双千兆（均 LAN）——未经实机测试
+# GitHub Actions 用原生 GNU aarch64 工具链编译，绕开本地 MSYS2 的链接器/依赖追踪问题。
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: 'optional build note'
+        required: false
+        default: ''
+      release_tag:
+        description: 'release tag (default an7581_YYMMDD, Asia/Shanghai)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'publish a GitHub release with the built assets'
+        type: boolean
+        required: false
+        default: false
+      board:
+        description: 'which board(s) to build'
+        type: choice
+        required: false
+        default: both
+        options:
+          - both
+          - w1701k
+          - w1700k
+  push:
+    branches:
+      - 'w1701k-ci'
+      - 'master'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [w1701k, w1700k]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Skip unrequested board (manual dispatch)
+        if: >-
+          inputs.board != '' && inputs.board != 'both' && inputs.board != matrix.board
+        run: echo "SKIP ${{ matrix.board }} (dispatch asked for ${{ inputs.board }})"
+
+      - name: Board source present check (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          ls -l configs/${{ matrix.board }}_defconfig \
+                dts/upstream/src/arm64/airoha/${{ matrix.board }}.dts \
+                arch/arm/dts/${{ matrix.board }}-u-boot.dtsi \
+                board/airoha/an7581/${{ matrix.board }}.env
+
+      - name: Install toolchain and host build deps
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc make bison flex libssl-dev python3 python3-pip \
+            device-tree-compiler swig xxd file
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Configure (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          make CROSS_COMPILE=aarch64-linux-gnu- ${{ matrix.board }}_defconfig
+          grep -E 'DEFAULT_DEVICE_TREE|OF_UPSTREAM|NET_LWIP|HTTPD_RECOVERY|TOOLS_LIBCRYPTO' .config || true
+
+      - name: Build (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          make -j"$(nproc)" CROSS_COMPILE=aarch64-linux-gnu- 2>&1 | tee build-${{ matrix.board }}.log
+          tail -25 build-${{ matrix.board }}.log
+
+      - name: Verify build artefacts (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          python3 ci/verify_build.py --board ${{ matrix.board }} \
+            --elf u-boot --ubin u-boot.bin --dtb dts/dt.dtb \
+            --readelf aarch64-linux-gnu-readelf --dtc scripts/dtc/dtc
+
+      - name: Shared + per-board regression checks (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          python3 - <<'PY'
+          import sys
+          board = '${{ matrix.board }}'
+          rec = open('net/lwip/httpd_recovery.c', encoding='utf-8').read()
+          rfb = open('board/airoha/an7581/an7581_rfb.c', encoding='utf-8').read()
+          dts = open('dts/upstream/src/arm64/airoha/%s.dts' % board, encoding='utf-8').read()
+          dtsi = open('arch/arm/dts/%s-u-boot.dtsi' % board, encoding='utf-8').read()
+          checks = []
+          # --- 共享下游修复（两板都必须具备） ---
+          checks += [
+            ('无残留 SoC-GPIO 网口灯数组', 'recovery_green_led_gpios', False, rec),
+            ('UBI 尺寸边界为 size <',
+             'if (size < RECOVERY_UBOOT_SLOT_FIT_OFFSET + sizeof(u32))', True, rec),
+            ('factory 卷保留含 w1700k',
+             'of_machine_is_compatible("gemtek,w1700k")', True, rec),
+            ('factory 卷保留含 w1701k',
+             'of_machine_is_compatible("gemtek,w1701k")', True, rec),
+            ('rfb 兼容判定含 w1700k（Web 恢复关键）',
+             'of_machine_is_compatible("gemtek,w1700k")', True, rfb),
+            ('rfb 兼容判定含 w1701k（Web 恢复关键）',
+             'of_machine_is_compatible("gemtek,w1701k")', True, rfb),
+            ('chainloader 文案按板选择', 'Expected %s-chainloader-slot.bin', True, rec),
+          ]
+          if board == 'w1701k':
+            checks += [
+              ('W1701K 2.5G PHY 采样地址 14/15',
+               'recovery_led_phy_w1701k[RECOVERY_LED_PORTS] = { 14, 15 }', True, rec),
+              ('DTS compatible 为 gemtek,w1701k',
+               'compatible = "gemtek,w1701k", "gemtek,w1701k-ubi"', True, dts),
+              ('DTS 型号为 W1701K', 'model = "Gemtek W1701K"', True, dts),
+              ('DTSI keep-first-stage-link',
+               'airoha,keep-first-stage-link', True, dtsi),
+            ]
+          else:
+            checks += [
+              ('W1700K 10G PHY 采样地址 5/8',
+               'recovery_led_phy_w1700k[RECOVERY_LED_PORTS] = { 5, 8 }', True, rec),
+              ('DTS compatible 为 gemtek,w1700k',
+               'compatible = "gemtek,w1700k", "gemtek,w1700k-ubi"', True, dts),
+              ('DTS 型号为 W1700K', 'model = "Gemtek W1700K"', True, dts),
+              ('DTSI 10G PHY poll 窗口 5..10',
+               'airoha,phy-poll-start = <5>', True, dtsi),
+            ]
+          failed = False
+          for name, token, want, text in checks:
+            present = token in text
+            if present == want:
+              print(f'PASS  {name}')
+            else:
+              print(f'FAIL  {name}  (present={present}, expected={want})')
+              failed = True
+          if failed:
+            sys.exit(1)
+          print('All shared + %s regression checks passed.' % board)
+          PY
+
+      - name: Pack chainloader slot (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          python3 ci/pack_${{ matrix.board }}_slot.py \
+            ci/xr1710g-chainloader-slot.bin u-boot.bin ${{ matrix.board }}-chainloader-slot.bin
+          python3 ci/verify_build.py --board ${{ matrix.board }} \
+            --slot ${{ matrix.board }}-chainloader-slot.bin --ubin u-boot.bin
+          md5sum ${{ matrix.board }}-chainloader-slot.bin u-boot.bin
+
+      - name: Build SHA256SUMS + validate slot header (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        run: |
+          python3 - <<'PY'
+          import sys
+          board = '${{ matrix.board }}'
+          slot = open('%s-chainloader-slot.bin' % board, 'rb').read()
+          SHIM = 8448
+          assert slot[:4] == b'\x27\x05\x19\x56', 'bad uImage magic'
+          assert slot[SHIM:SHIM+4] == b'\xd0\x0d\xfe\xed', 'bad FIT magic'
+          print(f'{board}: slot={len(slot)} B, shim={SHIM} B')
+          PY
+          sha256sum ${{ matrix.board }}-chainloader-slot.bin > SHA256SUMS-${{ matrix.board }}
+
+      - name: Upload artefacts (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.board }}-http-uboot
+          path: |
+            ${{ matrix.board }}-chainloader-slot.bin
+            SHA256SUMS-${{ matrix.board }}
+            u-boot.bin
+            u-boot.img
+            u-boot.dtb
+            dts/dt.dtb
+            build-${{ matrix.board }}.log
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: inputs.publish_release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download board artefacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="an7581_$(TZ=Asia/Shanghai date +%y%m%d)"
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
+      - name: Assemble combined release assets
+        run: |
+          mkdir -p out
+          find dist -name '*-chainloader-slot.bin' -exec cp {} out/ \;
+          cat dist/*/SHA256SUMS-* | sort > out/SHA256SUMS
+          ls -l out/
+          cat out/SHA256SUMS
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.value }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          TITLE="AN7581 $(TZ=Asia/Shanghai date +%Y-%m-%d) - HTTP Recovery"
+          sha_1=$(sha256sum out/w1701k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
+          sha_0=$(sha256sum out/w1700k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
+          cat > release-notes.md <<EOF
+          ## HTTP recovery U-Boot for AN7581 boards
+
+          Single source tree building both boards. Web recovery at
+          \`http://192.168.255.1\` (built-in DHCP server), firmware upload to
+          \`ubi:fit\` with UBI 2.0 / 1.5 / 1.0 layouts, \`/backup.html\` read-only
+          SPI-NAND backup, \`/upload/uboot\` chainloader update, and a U-Boot
+          shell with \`mtd\`/\`ubi\`/\`saveenv\`.
+
+          ### Images
+
+          | Board | Ports | Image | Status | SHA-256 |
+          | --- | --- | --- | --- | --- |
+          | W1701K | dual 2.5G LAN | \`w1701k-chainloader-slot.bin\` | hardware-tested | \`$sha_1\` |
+          | W1700K | dual 10G (1 WAN + 1 LAN) + dual GbE LAN | \`w1700k-chainloader-slot.bin\` | **NOT hardware-tested** | \`$sha_0\` |
+
+          Flash the matching image to the \`0x600000\` chainloader partition.
+          Verify with \`sha256sum -c SHA256SUMS\`. The bare FIT is the slot minus
+          its 8448-byte uImage prefix shim and is not shipped separately.
+
+          > W1700K build is **NOT hardware-tested** — use at your own risk and
+          > have serial/TFTP rescue ready before flashing.
+          EOF
+          if [ -n "$NOTE" ]; then
+            printf '\n> %s\n' "$NOTE" >> release-notes.md
+          fi
+          ASSETS=""
+          [ -f out/w1701k-chainloader-slot.bin ] && ASSETS="$ASSETS out/w1701k-chainloader-slot.bin"
+          [ -f out/w1700k-chainloader-slot.bin ] && ASSETS="$ASSETS out/w1700k-chainloader-slot.bin"
+          gh release create "$TAG" $ASSETS out/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file release-notes.md
+          echo "Published release $TAG"

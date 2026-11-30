@@ -298,7 +298,14 @@ struct recovery_dhcp_server {
  * this board.  Keep the PHY addresses correct so link sampling below
  * remains meaningful.
  */
-static const int recovery_led_phy_addrs[RECOVERY_LED_PORTS] = { 14, 15 };
+/* Per-board link-sampling PHY addresses (MDIO).  W1701K uses the internal
+ * EN8811H 2.5G PHYs at 14/15; W1700K/XR1710G use the external RTL8261 10G
+ * PHYs at 5/8.  The active set is chosen at runtime from the DTB compatible
+ * in recovery_led_init(), so a single source tree builds both boards.
+ */
+static const int recovery_led_phy_w1701k[RECOVERY_LED_PORTS] = { 14, 15 };
+static const int recovery_led_phy_w1700k[RECOVERY_LED_PORTS] = { 5, 8 };
+static const int *recovery_led_phy_addrs = recovery_led_phy_w1701k;
 
 static void recovery_led_ctrl_free(struct recovery_led_ctrl *ctrl)
 {
@@ -1190,7 +1197,18 @@ static int recovery_led_init(struct recovery_led_ctrl *ctrl)
 
 	memset(ctrl, 0, sizeof(*ctrl));
 
-	/* W1701K: do NOT hijack GPIO 43/44/33/34 as the XR1710G code did.
+	/* Select link-sampling PHY set from the board compatible. */
+	if (of_machine_is_compatible("gemtek,w1700k") ||
+	    of_machine_is_compatible("gemtek,w1700k-ubi") ||
+	    of_machine_is_compatible("econet,xr1710g") ||
+	    of_machine_is_compatible("econet,xr1710g-ubi") ||
+	    of_machine_is_compatible("gemtek,xr1710g") ||
+	    of_machine_is_compatible("gemtek,xr1710g-ubi"))
+		recovery_led_phy_addrs = recovery_led_phy_w1700k;
+	else
+		recovery_led_phy_addrs = recovery_led_phy_w1701k;
+
+	/* Do NOT hijack GPIO 43/44/33/34 as the XR1710G code did.
 	 * Those are not the port LEDs on this board (gpio33/34 are UART2
 	 * CTS/RTS), and reprogramming the SCU PHY-LED mux / GPIO direction
 	 * here has side effects.  The visible recovery indicator is the
@@ -1211,7 +1229,7 @@ static int recovery_led_phy_speed(struct recovery_led_ctrl *ctrl, int idx)
 {
 	int bmcr, bmsr, stat1000, ctrl1000, lpa;
 
-	if (!ctrl->mdio_dev || idx >= ARRAY_SIZE(recovery_led_phy_addrs))
+	if (!ctrl->mdio_dev || idx >= RECOVERY_LED_PORTS)
 		return 0;
 
 	bmsr = dm_mdio_read(ctrl->mdio_dev, recovery_led_phy_addrs[idx],
@@ -1720,7 +1738,10 @@ static int recovery_validate_uboot_slot_image(const void *image, size_t size)
 	    fit_magic != RECOVERY_FDT_MAGIC) {
 		printf("Invalid U-Boot slot image: magic[0]=0x%08x magic[0x%04x]=0x%08x\n",
 		       prefix_magic, RECOVERY_UBOOT_SLOT_FIT_OFFSET, fit_magic);
-		printf("Expected w1701k-chainloader-slot.bin, not u-boot.bin or bare .itb\n");
+		printf("Expected %s-chainloader-slot.bin, not u-boot.bin or bare .itb\n",
+		       of_machine_is_compatible("gemtek,w1700k") ||
+		       of_machine_is_compatible("gemtek,w1700k-ubi") ?
+		       "w1700k" : "w1701k");
 		return -EINVAL;
 	}
 

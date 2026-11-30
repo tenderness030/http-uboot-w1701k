@@ -9,10 +9,10 @@ CI 构建产物校验（不依赖任何第三方库）：
       （本地 lld 曾把 __bss_start 算成 0x0，导致 payload 头出现负偏移、真机卡 DRAM）
     * payload 头 [3]=_bss_start_ofs / [4]=_bss_end_ofs 必须为正且落在镜像范围内
     * 打包进镜像的 DTB 里 gdm1 必须 disabled，gdm2/gdm4 不得残留 pcs 属性
-      （pcs 指向 XR1710G 的 10G eth_pcs；W1701K 是 EN8811H 2.5G，必须走 phy-handle）
+      （W1700K 与 XR1710G 同为双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）；10G RTL8261：gdm1 okay、mdio phy5/8、phy-poll 5..10）
 
 封装阶段：
-  --slot w1701k-chainloader-slot.bin --ubin u-boot.bin
+  --slot w1700k-chainloader-slot.bin --ubin u-boot.bin
     * shim legacy uImage magic / hcrc / dcrc
     * FIT magic/total、三个 image 的 sha1、uboot@1 的 data 必须等于 u-boot.bin
 """
@@ -24,7 +24,9 @@ import subprocess
 import sys
 import zlib
 
-import pack_w1701k_slot as P  # 复用 parse_fdt / find_child
+import importlib
+# 按 --board 选择对应 pack 模块（两模块共享 parse_fdt / find_child 实现）。
+P = None
 
 
 def fail(msg):
@@ -76,13 +78,16 @@ def check_elf_and_payload(args):
         fail("payload 头 BSS 偏移与 ELF 符号不一致")
     ok(f"payload 头 BSS 偏移与 ELF 一致: {h_bss_start:#x}/{h_bss_end:#x}")
 
-    # --- W1701K 驱动修复确实编进镜像 ---
-    # 这条字符串来自 airoha_eth.c 的 probe() 提示；只有新驱动参与编译才会出现。
+    # --- W1700K 板级支持确实编进源码 ---
+    # W1700K 与 XR1710G 同为 10G 平台，网络驱动沿用上游，不改 airoha_eth.c。
+    # 关键改动是 an7581_rfb.c 的 compatible 判定必须含 w1700k，否则 Web 恢复不工作。
     ubin_bytes = open(args.ubin, "rb").read()
-    if b"airoha: W1701K keep-first-stage-link" not in ubin_bytes:
-        fail("u-boot.bin 缺少 W1701K keep-first-stage-link 驱动字符串"
-             "（airoha_eth.c 改动未编进镜像）")
-    ok("u-boot.bin: 含 W1701K keep-first-stage-link 驱动")
+    rfb_early = open("board/airoha/an7581/an7581_rfb.c", encoding="utf-8").read()
+    want_compat = ('gemtek,w1700k' if a.board == 'w1700k' else 'gemtek,w1701k')
+    if 'of_machine_is_compatible("%s")' % want_compat not in rfb_early:
+        fail("an7581_rfb.c 的 xr1710g_is_compatible() 缺少 %s 判定"
+             "（不加则该板 Web 恢复/UBI 探测不工作）" % want_compat)
+    ok("an7581_rfb.c: 含 %s 兼容判定" % want_compat)
 
     # --- DTB ---
     dts = subprocess.check_output(
@@ -101,27 +106,45 @@ def check_elf_and_payload(args):
                         return "\n".join(buf)
         return None
 
-    gdm1 = node_body("ethernet@1")
-    if not gdm1 or 'status = "disabled"' not in gdm1:
-        fail("DTB: gdm1 (10G fixed-link) 未禁用，会抢占 eth0")
-    ok("DTB: gdm1 disabled")
-
-    for n, phy in (("ethernet@2", "phy15"), ("ethernet@4", "phy14")):
-        body = node_body(n)
-        if not body:
-            fail(f"DTB: 找不到 {n}")
-        if "pcs = " in body:
-            fail(f"DTB: {n} 仍带 pcs 属性（XR1710G 10G PCS 路径）——删属性改动未生效")
-        if "phy-handle" not in body:
-            fail(f"DTB: {n} 缺 phy-handle（应指向 {phy}）")
-        if "2500base-x" not in body:
-            fail(f"DTB: {n} phy-mode 不是 2500base-x")
-        ok(f"DTB: {n} 无 pcs / 有 phy-handle / 2500base-x")
-
-    if "airoha,keep-first-stage-link" not in dts:
-        fail("DTB: &eth 缺少 airoha,keep-first-stage-link"
-             "（w1701k-u-boot.dtsi 改动未进 DTB，驱动不会进入 2.5G 模式）")
-    ok("DTB: &eth 带 airoha,keep-first-stage-link")
+    if a.board == "w1700k":
+        # W1700K/XR1710G 双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）：
+        # gdm1 保留 enable，外网经外部 RTL8261 PHY (MDIO 5/8)，
+        # recovery 走 phy-poll 5..10。
+        gdm1 = node_body("ethernet@1")
+        if not gdm1 or 'status = "okay"' not in gdm1:
+            fail("DTB: gdm1 (10G) 未 enable（W1700K 应为 okay）")
+        ok("DTB: gdm1 okay (10G RTL8261)")
+        for n in ("ethernet-phy@5", "ethernet-phy@8"):
+            body = node_body(n)
+            if not body:
+                fail(f"DTB: 找不到 {n} (外部 RTL8261 10G PHY)")
+            ok(f"DTB: {n} 存在")
+        if "airoha,phy-poll-start = <5>" not in dts or \
+           "airoha,phy-poll-end = <10>" not in dts:
+            fail("DTB: switch phy-poll 窗口不是 5..10")
+        ok("DTB: switch phy-poll 5..10")
+    else:
+        # W1701K 双 2.5G LAN：gdm2/gdm4 走 phy-handle (phy15/14,
+        # 2500base-x)，gdm1/10G 禁用，&eth 带 keep-first-stage-link。
+        gdm1 = node_body("ethernet@1")
+        if not gdm1 or 'status = "disabled"' not in gdm1:
+            fail("DTB: gdm1 (10G fixed-link) 未禁用，会抢占 eth0")
+        ok("DTB: gdm1 disabled")
+        for n, phy in (("ethernet@2", "phy15"), ("ethernet@4", "phy14")):
+            body = node_body(n)
+            if not body:
+                fail(f"DTB: 找不到 {n}")
+            if "pcs = " in body:
+                fail(f"DTB: {n} 仍带 pcs 属性（10G PCS 路径）——删属性改动未生效")
+            if "phy-handle" not in body:
+                fail(f"DTB: {n} 缺 phy-handle（应指向 {phy}）")
+            if "2500base-x" not in body:
+                fail(f"DTB: {n} phy-mode 不是 2500base-x")
+            ok(f"DTB: {n} 无 pcs / 有 phy-handle / 2500base-x")
+        if "airoha,keep-first-stage-link" not in dts:
+            fail("DTB: &eth 缺少 airoha,keep-first-stage-link"
+                 "（w1701k-u-boot.dtsi 改动未进 DTB）")
+        ok("DTB: &eth 带 airoha,keep-first-stage-link")
 
     # --- 发布版通用性：同一起始地址 + 按 UBI 版本的三种宽度 ---
     # YYH 上游设计：ubi / ubi1.5 / ubi1.0 都从 0x700000 开始，宽度分别
@@ -178,7 +201,8 @@ def check_elf_and_payload(args):
     # 曾经数组是 "文件名 + NUL + HTTP头" 但 struct 只跳过文件名长度，
     # 导致每个响应前面多出 1~2 个 0x00，浏览器/.NET/curl 全部拒绝解析，
     # 且 backup.html 因 name 无终止符直接 404。
-    fs_path = "lib/lwip/httpd/fsdata_xr1710g.c"
+    fs_path = ("lib/lwip/httpd/fsdata_w1700k.c" if a.board == "w1700k"
+               else "lib/lwip/httpd/fsdata_xr1710g.c")
     fsrc = open(fs_path, encoding="utf-8", newline="").read()
     for name, flen in (("data__backup_html", 12),
                        ("data__fail_html", 10),
@@ -261,9 +285,10 @@ def check_slot(args):
             ok("slot: uboot@1 data == u-boot.bin")
 
     ctrl = P.find_child(images, "fdt@1")[1]["data"]
-    if b"w1701k" not in ctrl:
-        fail("slot: 控制 DTB 未改成 w1701k")
-    ok("slot: 控制 DTB compatible = airoha,w1701k-chainloader-control")
+    want = a.board.encode()
+    if want not in ctrl:
+        fail(f"slot: 控制 DTB 未改成 {a.board}")
+    ok(f"slot: 控制 DTB compatible = airoha,{a.board}-chainloader-control")
     print("ALL SLOT CHECKS PASSED")
 
 
@@ -275,7 +300,11 @@ def main():
     ap.add_argument("--slot")
     ap.add_argument("--readelf", default="aarch64-linux-gnu-readelf")
     ap.add_argument("--dtc", default="scripts/dtc/dtc")
+    ap.add_argument("--board", choices=("w1701k", "w1700k"), required=True,
+                    help="target board (selects pack module / fsdata / DTB checks)")
     a = ap.parse_args()
+    global P
+    P = importlib.import_module("pack_%s_slot" % a.board)
     if a.slot:
         if not a.ubin:
             fail("--slot 需要同时给 --ubin")

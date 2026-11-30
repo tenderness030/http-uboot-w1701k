@@ -3,8 +3,15 @@
 # Copyright (C) 2024 Linaro Ltd.
 
 ifeq (y,$(CONFIG_HTTPD_RECOVERY))
+# 单源码树同时支持两块板：按 defconfig 的 device tree 选择已预生成的
+# fsdata（品牌字节等长替换，结构偏移一致），无需运行时品牌逻辑。
+ifeq ($(CONFIG_DEFAULT_DEVICE_TREE),airoha/w1700k)
+HTTPD_FSDATA := httpd/fsdata_w1700k.c
+else
+HTTPD_FSDATA := httpd/fsdata_xr1710g.c
+endif
 ccflags-y += -I$(srctree)/lib/lwip \
-	-DHTTPD_FSDATA_FILE=\"httpd/fsdata_xr1710g.c\" \
+	-DHTTPD_FSDATA_FILE=\"$(HTTPD_FSDATA)\" \
 	-Dfs_open=lwip_fs_open \
 	-Dfs_close=lwip_fs_close \
 	-Dfs_read=lwip_fs_read \
