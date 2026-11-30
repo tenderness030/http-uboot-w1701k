@@ -3,6 +3,7 @@
 > 本仓库是 [`YYH2913/http-uboot`](https://github.com/YYH2913/http-uboot)（XR1710G）的 **W1701K 移植版**，
 > 当前稳定版：**261129**，见
 > [release `w1701k_261129`](https://github.com/tenderness030/http-uboot-w1701k/releases/tag/w1701k_261129)。
+> 2026-12-01 源码修复：网口灯/PHY 地址、UBI factory 卷保留、校验文案与边界（见「二次审计修复」）。
 
 ## 目标
 
@@ -40,7 +41,7 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
 | u-boot 恢复网口 | mdio-bus + phy-poll 5..10           | switch 内部 MDIO + phy-poll 14..16                            |
 | gsw_port1-4 | 启用                                  | 全部 disabled                                                 |
 | pcie1       | 启用（10G）                             | 空置                                                          |
-| LED         | 绿17 蓝19 红29 白20 + LAN 灯 43/44/33/34 | 绿17 蓝19 红29 白20（无独立 LAN 灯）                                  |
+| LED         | 绿17 蓝19 红29 白20 + LAN 灯 43/44/33/34 | 状态灯 17/19/29/20 + 网口灯在 EN8811H PHY 内部（led@0 绿/led@1 琥珀，经 MDIO，Linux 驱动） |
 | MAC 路径      | gdm4=LAN(eth@4), gdm2=WAN(eth@2)    | 同左，兼容                                                       |
 
 ## 已完成的源码改动
@@ -55,7 +56,7 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
      
 2. **`dts/upstream/src/arm64/airoha/w1701k.dts`**（新建）
    - compatible = `"gemtek,w1701k"`, `"gemtek,w1701k-ubi"`
-   - UBI2 分区继承 XR1710G；删 pcie1、10G gdm1 外部 PHY、LAN LED
+   - UBI2 分区继承 XR1710G；删 pcie1、10G gdm1 外部 PHY；W1701K 网口灯是 PHY 内部 LED（见「二次审计修复」），故删除 XR1710G 的 GPIO 43/44/33/34 网口灯逻辑
    - gdm2(phy15, 2500base-x, wan)、gdm4(phy14, 2500base-x, lan)
    - gsw_port1-4 disabled；mdio 定义 phy14/phy15 及 reset GPIO
      
@@ -173,6 +174,12 @@ PHY/DSA 框架，两个口在 mt7530 switch 之后，要主动初始化双口需
 
 其它非致命提示：`UBI init error -22`、`qdma0 stop timed out` 不影响恢复功能。
 
+关于「双 LAN 口进恢复页」：dual-service 代码虽在驱动中，但被 `keep-first-stage-link`
+（`airoha_recovery_2p5g_mode()` 恒 true → `dual_service_enabled()` 恒 false）在 W1701K 上
+永久 gate 成死代码，当前 release 仅一个口能进恢复页。可用环境变量 `recovery_fport=2`
+切换到 WAN 口。该 gate 与 OpenWrt 的 WAN/LAN 划分无关——`wan`/`lan1` 由内核 DTS +
+`02_network` 决定，恢复态网络在跳转到内核时即消亡。
+
 ## 最终交付
 
 Release [`w1701k_261129`](https://github.com/tenderness030/http-uboot-w1701k/releases/tag/w1701k_261129)
@@ -187,6 +194,20 @@ Release [`w1701k_261129`](https://github.com/tenderness030/http-uboot-w1701k/rel
 CI 重编译产物与该 slot 仅差 8 字节，差异为 U-Boot 自动嵌入的版本串与编译时间戳
 （`gd9c5c43ca933-dirty` vs `ga8a8e51fbaf3`），功能代码完全一致；release 保留经过
 真机全功能测试的 w1701k-chainloader-slot.bin 。
+
+## 二次审计修复（2026-12-01）
+
+对全源码二次审计后修复 4 处移植遗留问题，均已固化进 master 源码并由 CI 回归检查守护：
+
+| 编号 | 文件 / 位置 | 修复内容 |
+| --- | --- | --- |
+| B1 | `net/lwip/httpd_recovery.c` LED 逻辑 | 移除 XR1710G 遗留的 SoC-GPIO 网口灯（43/44/33/34，在 W1701K 上复用为 UART2，有副作用）；PHY 地址 `{9,10}` → `{14,15}`。W1701K 网口灯是 EN8811H PHY 内部 LED，恢复态指示交由 DTS aliases 状态灯 |
+| B2 | `recovery_validate_uboot_slot_image()` | 错误文案 `Expected xr1710g-…` → `Expected w1701k-…` |
+| B3 | 同上 | 尺寸边界 `size <= 0x2104` → `size < 0x2104`，避免恰好 0x2104 的合法镜像被误拒 |
+| N1 | `recovery_preserve_ubi_volume()` | factory 卷保留判定补上 `gemtek,w1701k` / `gemtek,w1701k-ubi`，与相邻的 `recovery_ensure_preserved_ubi_volumes()` 一致 |
+
+这些修复不改变刷写流程与安全校验（magic 双校验、UBI 布局错配拒绝仍在擦写之前），
+现有 release `w1701k_261129` 产物功能不受影响；下次 CI 重编译产物将包含修复。
 
 ## 回退
 

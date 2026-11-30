@@ -288,9 +288,17 @@ struct recovery_dhcp_server {
 	ip4_addr_t dns;
 };
 
-static const int recovery_led_phy_addrs[RECOVERY_LED_PORTS] = { 9, 10 };
-static const u8 recovery_green_led_gpios[RECOVERY_LED_PORTS] = { 43, 44 };
-static const u8 recovery_yellow_led_gpios[RECOVERY_LED_PORTS] = { 33, 34 };
+/*
+ * W1701K port LEDs are internal to the two EN8811H PHYs (MDIO 14/15):
+ *   led@0 = green, led@1 = amber, driven by the Linux PHY driver.
+ * The XR1710G SoC-GPIO LEDs (43/44 green, 33/34 yellow) do not exist on
+ * W1701K, where gpio33/34 are muxed to UART2 -- touching them in U-Boot
+ * has side effects.  Recovery-state indication is handled by the status
+ * LEDs via DTS aliases (see recovery_status_led_*), which are correct on
+ * this board.  Keep the PHY addresses correct so link sampling below
+ * remains meaningful.
+ */
+static const int recovery_led_phy_addrs[RECOVERY_LED_PORTS] = { 14, 15 };
 
 static void recovery_led_ctrl_free(struct recovery_led_ctrl *ctrl)
 {
@@ -382,22 +390,12 @@ static void recovery_gpio_set_value(u8 gpio, bool active_low, int active)
 	recovery_clrsetbits_le32(reg, bit, set);
 }
 
-static void recovery_led_set_pin(u8 gpio, int on)
-{
-	recovery_gpio_set_value(gpio, true, on);
-}
-
 static void recovery_led_stop(struct recovery_led_ctrl *ctrl)
 {
-	int i;
-
-	if (!ctrl)
-		return;
-
-	for (i = 0; i < RECOVERY_LED_PORTS; i++) {
-		recovery_led_set_pin(recovery_green_led_gpios[i], 0);
-		recovery_led_set_pin(recovery_yellow_led_gpios[i], 0);
-	}
+	/* W1701K port LEDs belong to the EN8811H PHYs and are not driven
+	 * from U-Boot; nothing to reset here.  Status LEDs are released by
+	 * recovery_status_led_release() instead. */
+	(void)ctrl;
 }
 
 static void recovery_status_led_set(struct recovery_gpio_pin *pin, int on)
@@ -1188,23 +1186,15 @@ static void recovery_dhcp_server_stop(struct recovery_dhcp_server *srv)
 static int recovery_led_init(struct recovery_led_ctrl *ctrl)
 {
 	ofnode mdio_node;
-	int i, ret;
+	int ret;
 
 	memset(ctrl, 0, sizeof(*ctrl));
 
-	/* Make sure PHY LED mux is disabled so software can own the lines. */
-	recovery_clrsetbits_le32(RECOVERY_CHIP_SCU_BASE + RECOVERY_REG_GPIO_2ND_I2C_MODE,
-				 RECOVERY_GPIO_LAN0_LED0_MODE_MASK |
-				 RECOVERY_GPIO_LAN0_LED1_MODE_MASK |
-				 RECOVERY_GPIO_LAN1_LED0_MODE_MASK |
-				 RECOVERY_GPIO_LAN1_LED1_MODE_MASK, 0);
-
-	for (i = 0; i < RECOVERY_LED_PORTS; i++) {
-		recovery_gpio_prepare_output(recovery_green_led_gpios[i]);
-		recovery_gpio_prepare_output(recovery_yellow_led_gpios[i]);
-		recovery_led_set_pin(recovery_green_led_gpios[i], 0);
-		recovery_led_set_pin(recovery_yellow_led_gpios[i], 0);
-	}
+	/* W1701K: do NOT hijack GPIO 43/44/33/34 as the XR1710G code did.
+	 * Those are not the port LEDs on this board (gpio33/34 are UART2
+	 * CTS/RTS), and reprogramming the SCU PHY-LED mux / GPIO direction
+	 * here has side effects.  The visible recovery indicator is the
+	 * status LED set, driven from DTS aliases by recovery_status_led_*. */
 
 	mdio_node = ofnode_path("/soc/switch@1fb58000/mdio");
 	if (!ofnode_valid(mdio_node))
@@ -1283,10 +1273,7 @@ static int recovery_led_phy_speed(struct recovery_led_ctrl *ctrl, int idx)
 
 static void recovery_led_poll(struct recovery_led_ctrl *ctrl)
 {
-	ulong activity_ms;
 	ulong now;
-	bool activity;
-	bool blink_on;
 	bool poll_phys;
 	int i;
 
@@ -1319,19 +1306,12 @@ static void recovery_led_poll(struct recovery_led_ctrl *ctrl)
 			ctrl->mdio_fault = false;
 	}
 
-	activity_ms = airoha_recovery_get_lan_activity_ms();
-	activity = activity_ms && now - activity_ms <= RECOVERY_LED_ACTIVITY_MS;
-	blink_on = !activity ||
-		   ((now / RECOVERY_LED_BLINK_MS) & 1);
-
-	for (i = 0; i < RECOVERY_LED_PORTS; i++) {
-		recovery_led_set_pin(recovery_green_led_gpios[i],
-				     ctrl->speed[i] == SPEED_1000 && blink_on);
-		recovery_led_set_pin(recovery_yellow_led_gpios[i],
-				     (ctrl->speed[i] == SPEED_10 ||
-				      ctrl->speed[i] == SPEED_100) &&
-					     blink_on);
-	}
+	/* W1701K: no SoC-GPIO port LEDs.  Link speed is sampled into
+	 * ctrl->speed[] for potential consumers; the physical port LEDs are
+	 * owned by the EN8811H PHY driver after Linux boots (U-Boot does not
+	 * load the MD32 firmware at this stage, so they cannot be driven
+	 * here).  The visible recovery indicator is recovery_status_led_poll().
+	 */
 }
 
 static const char *recovery_default_target(enum upload_target tgt)
@@ -1727,7 +1707,7 @@ static int recovery_validate_uboot_slot_image(const void *image, size_t size)
 	u32 prefix_magic;
 	u32 fit_magic;
 
-	if (size <= RECOVERY_UBOOT_SLOT_FIT_OFFSET + sizeof(u32)) {
+	if (size < RECOVERY_UBOOT_SLOT_FIT_OFFSET + sizeof(u32)) {
 		printf("U-Boot slot image is too small: %lu bytes\n",
 		       (unsigned long)size);
 		return -EINVAL;
@@ -1740,7 +1720,7 @@ static int recovery_validate_uboot_slot_image(const void *image, size_t size)
 	    fit_magic != RECOVERY_FDT_MAGIC) {
 		printf("Invalid U-Boot slot image: magic[0]=0x%08x magic[0x%04x]=0x%08x\n",
 		       prefix_magic, RECOVERY_UBOOT_SLOT_FIT_OFFSET, fit_magic);
-		printf("Expected xr1710g-chainloader-slot.bin, not u-boot.bin or bare .itb\n");
+		printf("Expected w1701k-chainloader-slot.bin, not u-boot.bin or bare .itb\n");
 		return -EINVAL;
 	}
 
@@ -2297,7 +2277,9 @@ static bool recovery_preserve_ubi_volume(const char *name)
 		return !strcmp(name, "factory");
 
 	if (of_machine_is_compatible("gemtek,w1700k") ||
-	    of_machine_is_compatible("gemtek,w1700k-ubi"))
+	    of_machine_is_compatible("gemtek,w1700k-ubi") ||
+	    of_machine_is_compatible("gemtek,w1701k") ||
+	    of_machine_is_compatible("gemtek,w1701k-ubi"))
 		return !strcmp(name, "factory");
 
 	return false;
