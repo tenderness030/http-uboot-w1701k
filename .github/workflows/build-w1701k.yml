@@ -121,18 +121,16 @@ jobs:
           python3 ci/verify_build.py --slot w1701k-chainloader-slot.bin --ubin u-boot.bin
           md5sum w1701k-chainloader-slot.bin u-boot.bin
 
-      - name: Build release assets (bare FIT + SHA256SUMS)
+      - name: Build release assets (SHA256SUMS)
         run: |
           python3 - <<'PY'
           slot = open('w1701k-chainloader-slot.bin', 'rb').read()
           SHIM = 8448  # legacy uImage prefix shim
           assert slot[:4] == b'\x27\x05\x19\x56', 'bad uImage magic'
-          itb = slot[SHIM:]
-          assert itb[:4] == b'\xd0\x0d\xfe\xed', 'bad FIT magic'
-          open('w1701k-chainloader.itb', 'wb').write(itb)
-          print(f'slot={len(slot)} B, itb={len(itb)} B, shim={SHIM} B')
+          assert slot[SHIM:SHIM+4] == b'\xd0\x0d\xfe\xed', 'bad FIT magic'
+          print(f'slot={len(slot)} B, shim={SHIM} B')
           PY
-          sha256sum w1701k-chainloader-slot.bin w1701k-chainloader.itb > SHA256SUMS
+          sha256sum w1701k-chainloader-slot.bin > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload artefacts
@@ -141,7 +139,6 @@ jobs:
           name: w1701k-http-uboot
           path: |
             w1701k-chainloader-slot.bin
-            w1701k-chainloader.itb
             SHA256SUMS
             u-boot.bin
             u-boot.img
@@ -191,16 +188,15 @@ jobs:
           \`$sha_slot\`
 
           Flash \`w1701k-chainloader-slot.bin\` to the \`0x600000\` chainloader partition.
-          \`w1701k-chainloader.itb\` is the bare chainloader FIT (the slot minus its
-          8448-byte legacy uImage prefix shim), for RAM-only validation.
-          Verify both files with \`SHA256SUMS\`.
+          (The bare FIT is the slot minus its 8448-byte legacy uImage prefix shim and
+          is no longer shipped as a separate file.)
+          Verify the file with \`SHA256SUMS\`.
           EOF
           if [ -n "$NOTE" ]; then
             printf '\n> %s\n' "$NOTE" >> release-notes.md
           fi
           gh release create "$TAG" \
             w1701k-chainloader-slot.bin \
-            w1701k-chainloader.itb \
             SHA256SUMS \
             --target "$GITHUB_SHA" \
             --title "$TITLE" \
