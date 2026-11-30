@@ -1,7 +1,7 @@
 # 将 YYH2913 http-uboot 移植到 Gemtek W1701K
 
 > 本仓库是 [`YYH2913/http-uboot`](https://github.com/YYH2913/http-uboot)（XR1710G）的 **W1701K 移植版**，
-> 当前稳定版：**261129**，见
+> 当前版本按时间标识：**261129**（即 2026-11-29），见
 > [release `w1701k_261129`](https://github.com/tenderness030/http-uboot-w1701k/releases/tag/w1701k_261129)。
 > 2026-12-01 源码修复：网口灯/PHY 地址、UBI factory 卷保留、校验文案与边界（见「二次审计修复」）。
 
@@ -134,6 +134,18 @@ XR1710G slot.bin 提取的 8448 B shim（代码通用，仅 image name 含机型
 
 - **串口 XMODEM**：断电重启打断进 `ECNT>`，XMODEM 传 slot 到 RAM，
   `flash erase 0x600000 0x100000` + `flash write` + `cmp.b` 校验后 `reset`。
+- **TFTPD 网络刷写**：PC 侧开 tftpd（如 tftp64 / dnsmasq），设备网口连 PC 同网段，
+  在 `ECNT>` 下设 IP 后用 `tftp` 把 slot 下载到 RAM，再擦写校验：
+  ```sh
+  setenv ipaddr 192.168.1.2          # 设备 IP，按你的网段改
+  setenv serverip 192.168.1.100      # tftpd 服务器 IP
+  tftp 0x81800000 w1701k-chainloader-slot.bin
+  flash erase 0x600000 0x100000
+  flash write 0x600000 0x81800000 0x100000
+  cmp.b 0x600000 0x81800000 0x100000
+  reset
+  ```
+  注：一级 U-Boot 默认只有 LAN 口网络可用；tftp 传输前确认链路已建立。
 - **HTTP 恢复页**：`POST /upload/uboot` 上传 slot 镜像，服务端校验 magic 后擦写，
   完成后自动重启。
 
