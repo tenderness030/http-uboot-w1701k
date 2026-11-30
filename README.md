@@ -14,9 +14,15 @@ Q Fiber / Gemtek **W1701K**（Airoha AN7581，双 2.5GbE，512 MiB SPI-NAND）�
 - U-Boot 命令行、`mtd`/`ubi` 卷操作、环境变量 `saveenv` 均可用；
 - 刷入 `w1701k-chainloader-slot.bin` 到 `0x600000` 即完成安装。
 
-## 分区布局
+## 依据
 
-与 XR1710G / W1700K 的 UBI2 布局一致（同为 AN7581）：
+| 设备 | 关系 |
+| --- | --- |
+| XR1710G | http-uboot 原生支持。与 W1700K 同配置，仅 10G PHY 从 RTL8261N 变 RTL8261BE、LED 引脚不同 |
+| W1700K | hurrian 提供 chainloader DTS/defconfig（commit `98c3dd6`）；板载 **Zigbee / 蓝牙 / GPS** |
+| **W1701K** | 与 W1700K 近亲，但只有两个 2.5G 口（无 10G、无千兆）；gsw_port1-4 禁用、pcie1 空置 |
+
+三者 **UBI2 分区布局完全一致**，SoC 同为 AN7581，恢复逻辑通用：
 
 ```
 vendor      0x00000000  0x00600000  (ro)
@@ -25,11 +31,17 @@ ubi         0x00700000  0x1f700000  (ubootenv/ubootenv2/uboot/fit/factory/recove
 reserved    0x01fe0000  0x00200000  (ro, BMT)
 ```
 
-## 硬件要点
+## 硬件差异（移植核心）
 
-- 2.5G 内部 PHY：LAN = phy14（reset GPIO46）、WAN = phy15（reset GPIO27）；MAC 路径 gdm4 = LAN、gdm2 = WAN；
-- 恢复态用 switch 内部 MDIO + phy-poll 14..16；`gsw_port1-4` 禁用、pcie1 空置；
-- 状态灯 GPIO 17/19/29/20；网口灯为 EN8811H PHY 内部 LED（led@0 绿 / led@1 琥珀，经 MDIO，Linux 驱动控制）。
+| 项 | XR1710G / W1700K | **W1701K** |
+| --- | --- | --- |
+| WAN/LAN | 10G 外部 RTL8261 PHY @ MDIO 5/8，极性反转 | 2.5G 内部 PHY：LAN=phy14(reset GPIO46)、WAN=phy15(reset GPIO27) |
+| u-boot 恢复网口 | mdio-bus + phy-poll 5..10 | switch 内部 MDIO + phy-poll 14..16 |
+| gsw_port1-4 | 启用 | 全部 disabled |
+| pcie1 | 启用（10G） | 空置 |
+| LED | 绿17 蓝19 红29 白20 + LAN 灯 43/44/33/34 | 状态灯 17/19/29/20 + 网口灯在 EN8811H PHY 内部（led@0 绿/led@1 琥珀，经 MDIO，Linux 驱动） |
+| MAC 路径 | gdm4=LAN(eth@4), gdm2=WAN(eth@2) | 同左，兼容 |
+| Zigbee / 蓝牙 / GPS | W1700K 板载 | 本移植不涉及（以 W1701K 设备实际配置为准） |
 
 ## 编译
 
