@@ -76,6 +76,25 @@ setenv fdt_high 0xac000000
 setenv bootcmd 'flash read 0x602100 0x4000000 $loadaddr; bootm'
 ```
 
+## 实测验证
+
+移植期真机全功能实测（静态页/API、备份、刷 U-Boot、非法镜像、非法 layout、状态机恢复、U-Boot 命令行）全部通过：
+
+| 功能 | 结果 |
+| --- | --- |
+| 静态页面 `/`、`index.html`、`fail.html`、`backup.html` | 200；未知 URI 正确 404 |
+| `/about`、`/status`、`/ok` | 200，JSON/文本正常 |
+| `/backup/info` | 返回 512 MiB flash + 6 分区表（ubi / ubi1.5 / ubi1.0 三宽度） |
+| `/backup/mtd2.bin` | 备份回读与刷入的 slot 逐字节一致 |
+| `/backup/full.bin` | 512 MiB 流式输出正常 |
+| `/upload/uboot` | HTTP 200，擦 1 MiB + 写 1 MiB，`ok:1, error:0`，刷完自动重启 |
+| 非法 U-Boot 镜像（全 0） | magic 校验拒绝，`erase_done:0, write_done:0`，一块未擦 |
+| 非法 `layout`（9.9 / abc / 0 / 2.0x） | 全部拒绝，flash 无写入 |
+| 连续两次错配上传 | 两次独立拒绝，失败后能立即接受新请求，状态机不卡死 |
+| U-Boot 命令行 | `help`、`mtd list`、`ubi list/info/read`、`printenv`、`setenv`、`saveenv`、`boot` 全正常 |
+
+启动验证：`detected UBI 2.0 on 'ubi'`、无 `aligned FDT fixup`、无致命错误；Linux 正常启动到 preinit，`VFS: Mounted root`，`br-lan 192.168.6.1/24`。
+
 ## 下载
 
 Release [`w1701k_261201`](https://github.com/tenderness030/http-uboot-w1701k/releases/tag/w1701k_261201) 提供：
