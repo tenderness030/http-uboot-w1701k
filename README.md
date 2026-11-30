@@ -3,9 +3,9 @@
 > 本仓库是 [`YYH2913/http-uboot`](https://github.com/YYH2913/http-uboot)（XR1710G）的 **W1701K 移植版**，
 > 源码、CI 与 Release 都在本仓库。当前发布见 [release `w1701k_261201`](https://github.com/tenderness030/http-uboot-w1701k/releases/tag/w1701k_261201)。
 
-## 当前功能
+## 目标
 
-Q Fiber / Gemtek **W1701K**（Airoha AN7581，双 2.5GbE，512 MiB SPI-NAND）上运行的 U-Boot + Web 恢复 bootloader，具备：
+把基于 U-Boot、带 Web 恢复界面的 bootloader 移植到 Q Fiber / Gemtek **W1701K**（Airoha AN7581，双 2.5GbE，512 MiB SPI-NAND）。移植完成后具备：
 
 - 开机长按 reset 进入 `http://192.168.255.1` Web 恢复界面，内置 DHCP server，PC 接网线自动获址；
 - 上传固件写 `ubi:fit`，支持 **UBI 2.0 / 1.5 / 1.0** 三种布局校验，布局错配在**擦写之前**拒绝；
@@ -42,6 +42,21 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
 | LED | 绿17 蓝19 红29 白20 + LAN 灯 43/44/33/34 | 状态灯 17/19/29/20 + 网口灯在 EN8811H PHY 内部（led@0 绿/led@1 琥珀，经 MDIO，Linux 驱动） |
 | MAC 路径 | gdm4=LAN(eth@4), gdm2=WAN(eth@2) | 同左，兼容 |
 | Zigbee / 蓝牙 / GPS | W1700K 板载 | 本移植不涉及（以 W1701K 设备实际配置为准） |
+
+## 已完成的源码改动
+
+板级源码已直接放进 U-Boot 标准目录（与上游按板布局一致），CI 检测到 `configs/w1701k_defconfig` 即跳过 apply patch；`ci/w1701k-port-clean.patch` 保留作历史。
+
+1. **`configs/w1701k_defconfig`**（新建）：设 `CONFIG_DEFAULT_DEVICE_TREE="airoha/w1701k"`、`CONFIG_DEFAULT_FDT_FILE="w1701k"`、`CONFIG_ENV_SOURCE_FILE="w1701k"`，保留 `CONFIG_NET_LWIP=y`、`CONFIG_HTTPD_RECOVERY=y`、`CONFIG_BUILD_TARGET="u-boot.img"`。
+2. **`dts/upstream/src/arm64/airoha/w1701k.dts`**（新建）：compatible `gemtek,w1701k` / `gemtek,w1701k-ubi`；继承 UBI2 分区，删 pcie1 与 10G gdm1 外部 PHY；W1701K 网口灯为 EN8811H PHY 内部 LED，故删 XR1710G 的 GPIO 43/44/33/34 网口灯逻辑；gdm2(phy15, 2500base-x, wan)、gdm4(phy14, 2500base-x, lan)；gsw_port1-4 disabled。
+3. **`arch/arm/dts/w1701k-u-boot.dtsi`**（新建）：删 XR1710G 外部 RTL8261 mdio-bus 节点与 `PHY_POL_INVERT`；`airoha,phy-poll-start = <14>; airoha,phy-poll-end = <16>;`。
+4. **`board/airoha/an7581/an7581_rfb.c`**（修改，**关键**）：`xr1710g_is_compatible()` 增加 `gemtek,w1701k` / `gemtek,w1701k-ubi` 判定——该函数控制 UBI 布局探测、factory 同步、运行时 MAC 同步、FDT MAC fixup、recovery 按键检测 5 处功能，不加则 Web 恢复不工作。
+5. **`board/airoha/an7581/w1701k.env`**（新建）：内容与 `xr1710g.env` 通用（bootargs 已 `root=/dev/fit0`、分区 `ubi`），无需特殊改动。
+6. **`drivers/net/airoha_eth.c`**（修改）：keep-first-stage-link 保留一级 U-Boot 已建立的 2.5G 链路，不重新初始化 EN8811H；修复 10G 路径破坏 EN8811H 链路、RX DROP 丢弃 sport `0x18` 帧、lld BSS OVERLAY、FDT fixup 掩盖布局错配、factory 卷/env 丢失等问题。
+7. **`net/lwip/httpd_recovery.c`**（修改）：UBI 2.0 / 1.5 / 1.0 三布局解析与错配拒绝；`/upload/uboot` 校验与刷写；`/backup/info`、`/backup/full.bin`、`/backup/mtdN.bin` 只读备份；`/about`、`/status`。
+8. **Web 页面与 fsdata**：`lib/lwip/httpd/htdocs/{backup,fail,index}.html` 中 `XR1710G` → `W1701K`；无 host cc，用 Python 复刻 makefsdata 逻辑重生成 `fsdata_xr1710g.c`（字节流验证 7 处 W1701K、0 处 XR1710G），并修掉 NUL 前缀问题。
+
+> U-Boot 的 DTS 通过 `CONFIG_DEFAULT_DEVICE_TREE` 按路径自动查找，`<name>-u-boot.dtsi` 由 `scripts/Makefile.lib` 的 wildcard 规则自动包含，无需改任何 Makefile。
 
 ## 编译
 
@@ -130,6 +145,12 @@ Release [`w1701k_261201`](https://github.com/tenderness030/http-uboot-w1701k/rel
 - 恢复模式**仅一个 2.5G 口可用**（默认 LAN/phy14，可用 `recovery_fport=2` 切到 WAN）；Linux 启动后两个网口均正常。dual-service 代码在 W1701K 上被 `keep-first-stage-link` gate 成死代码，且 WAN PHY 未在 U-Boot 侧加载 EN8811H MD32 固件。该 gate 与 OpenWrt 的 WAN/LAN 划分无关（后者由内核 DTS + `02_network` 决定）。
 - 网口指示灯为 EN8811H PHY 内部 LED，由 Linux PHY 驱动控制；恢复态用 DTS aliases 状态灯指示。
 - 非法上传返回 HTTP 200 + `fail.html`（不写 flash，UX 小瑕疵）；`UBI init error -22`、`qdma0 stop timed out` 为非致命提示，不影响恢复功能。
+
+## 回退
+
+- 从串口 XMODEM 或恢复页 `/upload/uboot` 重新刷入 chainloader 备份即可；
+- 原厂 `ECNT>` TFTP + `flash write` 通道亦可写回 `0x600000`；
+- 刷 chainloader **不影响** `ubi:fit` 卷与已安装的固件系统。
 
 ## 参考
 
