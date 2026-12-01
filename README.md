@@ -37,7 +37,7 @@
 
 | 设备 | 关系 |
 | --- | --- |
-| XR1710G | http-uboot 原生支持。**双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）**；10G PHY 为 RTL8261N |
+| XR1710G | http-uboot 原生支持。10G PHY 为 RTL8261N |
 | W1700K | hurrian 提供 chainloader DTS/defconfig（commit `98c3dd6`）；同为**双 10G + 双千兆**，10G PHY 换 RTL8261BE；板载 **Zigbee / 蓝牙 / GPS** |
 | **W1701K** | 与 W1700K 近亲，但端口不同：**双 2.5G LAN 口**（无 10G、无千兆）；gsw_port1-4 禁用、pcie1 空置 |
 
