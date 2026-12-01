@@ -132,7 +132,9 @@ reset
 
 ### HTTP 恢复页刷写
 
-先进入恢复态（第三方系统待 LED 亮起后长按 reset；原厂 W1701K 需先按 CAUTION 设置好 `bootcmd` 使其默认引导进 chainloader），访问 `http://192.168.255.1`，`POST /upload/uboot` 上传对应 slot，上传后擦写并自动重启。
+先进入 HTTP 恢复态，在浏览器访问 `http://192.168.255.1`，上传对应板的 slot 即完成刷写。
+
+> ⚠️ **原厂系统默认 `bootflag=1`，开机直接进入系统、跳过了 U-Boot chainloader 引导**，需先按上方「刷写准备」设置好引导环境变量。
 
 ## 实测验证（仅 W1701K）
 
