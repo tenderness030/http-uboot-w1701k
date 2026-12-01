@@ -11,7 +11,7 @@
 
 > [!CAUTION]
 > 原厂系统默认 `bootflag=1`，开机直接进入系统、**跳过了 U-Boot chainloader 引导**，
-> 因此需按[上游仓库](https://github.com/YYH2913/http-uboot)的方式先把引导环境变量设置好（见「刷写方式」）。
+> 因此需按[上游仓库](https://github.com/YYH2913/http-uboot)的方式配置引导环境变量（见「刷写方式」）。
 
 ## 目标
 
