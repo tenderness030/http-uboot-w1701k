@@ -8,8 +8,12 @@ CI 构建产物校验（不依赖任何第三方库）：
     * ELF 符号 __bss_start / __bss_end / _start 必须存在，且 bss 是 _start 之后的正偏移
       （本地 lld 曾把 __bss_start 算成 0x0，导致 payload 头出现负偏移、真机卡 DRAM）
     * payload 头 [3]=_bss_start_ofs / [4]=_bss_end_ofs 必须为正且落在镜像范围内
-    * 打包进镜像的 DTB 里 gdm1 必须 disabled，gdm2/gdm4 不得残留 pcs 属性
-      （W1700K 与 XR1710G 同为双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）；10G RTL8261：gdm1 okay、mdio phy5/8、phy-poll 5..10）
+    * 打包进 U-Boot 镜像的 DTB 里 gdm1 (ethernet@1, 内部 10G fixed-link) 统一
+      disabled（an7581-u-boot.dtsi 对所有板生效，避免恢复态抢占 eth0）；
+      W1701K 的 gdm2/gdm4 不得残留 pcs 属性、须走 phy-handle + 2500base-x。
+      注意各板主 DTS 中的 `&gdm1 { status = "okay" }` 只作用于 Linux 内核 DTB，
+      不进 U-Boot DTB，故此处一律按 disabled 校验。
+      （W1700K 与 XR1710G 同为双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）；10G RTL8261：mdio phy5/8、phy-poll 5..10）
 
 封装阶段：
   --slot w1700k-chainloader-slot.bin --ubin u-boot.bin

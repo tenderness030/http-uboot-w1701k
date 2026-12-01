@@ -223,10 +223,6 @@
 	status = "okay";
 };
 
-&gdm1 {
-	status = "disabled";
-};
-
 /* W1701K 的 2.5G 口（gdm2/gdm4 + switch MDIO phy14/15）在
  * w1701k-u-boot.dtsi 中配置——那些 label 由 an7581-u-boot.dtsi 定义，
  * 必须等 include 展开后才能引用。 */
