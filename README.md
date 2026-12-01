@@ -5,9 +5,9 @@
 > 源码、CI 与 Release 都在本仓库。
 
 > [!WARNING]
-> **W1700K 固件未经实机测试（NOT hardware-tested）。** 它由 GitHub Action 从源码编译并校验产物结构，
-> 但从未在真实 W1700K 设备上验证启动、网口、按键或刷写流程。刷入前请准备串口/TFTP 救砖手段，
-> 并强烈建议先备份整片 SPI-NAND。W1701K 固件已在真机完整验证。
+> **W1700K 固件无实机测试（NOT hardware-tested）。** 它由 GitHub Action 从源码编译并校验产物结构，
+> 但从未在真实 W1700K 设备上验证启动、网口、按键或刷写流程。刷入前请准备救砖手段，
+> 并强烈建议先备份整片 SPI-NAND。
 
 > [!CAUTION]
 > 原厂系统默认 `bootflag=1`，开机直接进入系统、**跳过了 U-Boot chainloader 引导**，
