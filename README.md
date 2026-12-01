@@ -24,12 +24,11 @@
 
 两者同为 Airoha AN7581、512 MiB SPI-NAND，移植完成后具备：
 
-- Web 恢复界面 `http://192.168.255.1`，内置 DHCP server，PC 接网线自动获址（进入方式依系统而异：第三方 OpenWrt 待 LED 亮起后长按 reset 进入；**原厂 W1701K 需先按 CAUTION 设置好 `bootcmd`，使其默认引导进 chainloader**）；
+- Web 恢复界面 `http://192.168.255.1`，内置 DHCP server；
 - 上传固件写 `ubi:fit`，支持 **UBI 2.0 / 1.5 / 1.0** 三种布局；
-- `/backup.html` 只读备份整片 512 MiB SPI-NAND 数据区或单个 MTD 分区；
-- HTTP 上传 U-Boot chainloader（`/upload/uboot`）；
-- U-Boot 命令行、`mtd`/`ubi` 卷操作、环境变量 `saveenv` 均可用；
-- 刷入 `w1701k-chainloader-slot.bin` / `w1700k-chainloader-slot.bin` 到 `0x600000` 即完成安装。
+- `/backup.html` 只读备份整片 SPI-NAND 数据区或单个 MTD 分区；
+- `/upload/uboot` 在线刷写 chainloader；
+- U-Boot 命令行、`mtd`/`ubi` 卷操作、环境变量 `saveenv` 可用。
 
 > 上述 Web 恢复能力（上传、备份、布局选择、镜像校验）沿用上游 http-uboot，本仓库只做板级移植；
 > 上游原生功能与用法详见[上游仓库](https://github.com/YYH2913/http-uboot)。
