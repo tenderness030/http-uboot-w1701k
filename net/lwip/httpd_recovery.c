@@ -1946,7 +1946,8 @@ static u32 recovery_firmware_ubi_size(const void *image, size_t size)
 				 */
 				if (in_fdt_image && depth == image_depth) {
 					if (data_pos && data_sz &&
-					    data_pos + data_sz <= size) {
+					    (unsigned long long)data_pos + data_sz <=
+					    (unsigned long long)size) {
 						result = recovery_fdt_ubi_size(
 							fit + data_pos, data_sz);
 						if (result)
