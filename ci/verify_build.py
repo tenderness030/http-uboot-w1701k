@@ -83,7 +83,7 @@ def check_elf_and_payload(args):
     # 关键改动是 an7581_rfb.c 的 compatible 判定必须含 w1700k，否则 Web 恢复不工作。
     ubin_bytes = open(args.ubin, "rb").read()
     rfb_early = open("board/airoha/an7581/an7581_rfb.c", encoding="utf-8").read()
-    want_compat = ('gemtek,w1700k' if a.board == 'w1700k' else 'gemtek,w1701k')
+    want_compat = ('gemtek,w1700k' if args.board == 'w1700k' else 'gemtek,w1701k')
     if 'of_machine_is_compatible("%s")' % want_compat not in rfb_early:
         fail("an7581_rfb.c 的 xr1710g_is_compatible() 缺少 %s 判定"
              "（不加则该板 Web 恢复/UBI 探测不工作）" % want_compat)
@@ -106,7 +106,7 @@ def check_elf_and_payload(args):
                         return "\n".join(buf)
         return None
 
-    if a.board == "w1700k":
+    if args.board == "w1700k":
         # W1700K/XR1710G 双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）：
         # gdm1 保留 enable，外网经外部 RTL8261 PHY (MDIO 5/8)，
         # recovery 走 phy-poll 5..10。
@@ -201,7 +201,7 @@ def check_elf_and_payload(args):
     # 曾经数组是 "文件名 + NUL + HTTP头" 但 struct 只跳过文件名长度，
     # 导致每个响应前面多出 1~2 个 0x00，浏览器/.NET/curl 全部拒绝解析，
     # 且 backup.html 因 name 无终止符直接 404。
-    fs_path = ("lib/lwip/httpd/fsdata_w1700k.c" if a.board == "w1700k"
+    fs_path = ("lib/lwip/httpd/fsdata_w1700k.c" if args.board == "w1700k"
                else "lib/lwip/httpd/fsdata_xr1710g.c")
     fsrc = open(fs_path, encoding="utf-8", newline="").read()
     for name, flen in (("data__backup_html", 12),
@@ -285,10 +285,10 @@ def check_slot(args):
             ok("slot: uboot@1 data == u-boot.bin")
 
     ctrl = P.find_child(images, "fdt@1")[1]["data"]
-    want = a.board.encode()
+    want = args.board.encode()
     if want not in ctrl:
-        fail(f"slot: 控制 DTB 未改成 {a.board}")
-    ok(f"slot: 控制 DTB compatible = airoha,{a.board}-chainloader-control")
+        fail(f"slot: 控制 DTB 未改成 {args.board}")
+    ok(f"slot: 控制 DTB compatible = airoha,{args.board}-chainloader-control")
     print("ALL SLOT CHECKS PASSED")
 
 
