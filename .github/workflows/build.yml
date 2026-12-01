@@ -272,7 +272,7 @@ jobs:
           if printf '%s' "$TAG" | grep -qi initial; then
             TITLE="$MODEL 初始版本"
           else
-            TITLE="$MODEL $(TZ=Asia/Shanghai date +%Y-%m-%d)"
+            TITLE="$MODEL $(TZ=Asia/Shanghai date +%Y-%m-%d) - HTTP Recovery"
           fi
           echo "Release title: $TITLE"
           sha_1=$(sha256sum out/w1701k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
