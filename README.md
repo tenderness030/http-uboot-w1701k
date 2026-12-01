@@ -20,7 +20,7 @@
 | 板卡 | 端口配置 | 状态 |
 | --- | --- | --- |
 | Gemtek / Q Fiber **W1701K** | 双 2.5G LAN 口（EN8811H 内部 PHY 14/15） | 真机实测通过 |
-| Gemtek / Q Fiber **W1700K** | **双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）** | **未经实机测试** |
+| Gemtek / Q Fiber **W1700K** | **双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）** | **无实机测试** |
 
 两者同为 Airoha AN7581、512 MiB SPI-NAND，移植完成后具备：
 
