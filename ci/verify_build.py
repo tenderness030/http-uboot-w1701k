@@ -122,8 +122,12 @@ def check_elf_and_payload(args):
             if not body:
                 fail(f"DTB: 找不到 {n} (外部 RTL8261 10G PHY)")
             ok(f"DTB: {n} 存在")
-        if "airoha,phy-poll-start = <5>" not in dts or \
-           "airoha,phy-poll-end = <10>" not in dts:
+        # dtc -O dts 把十进制 cell 补零输出（<5> -> <0x05>, <10> -> <0x0a>），
+        # 因此按数值解析 cell，兼容十进制 / 十六进制两种写法。
+        def poll_val(name):
+            m = re.search(r"airoha," + name + r" = <([^>]+)>", dts)
+            return int(m.group(1), 0) if m else None
+        if (poll_val("phy-poll-start"), poll_val("phy-poll-end")) != (5, 10):
             fail("DTB: switch phy-poll 窗口不是 5..10")
         ok("DTB: switch phy-poll 5..10")
     else:
