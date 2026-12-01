@@ -262,7 +262,19 @@ jobs:
           TAG: ${{ steps.tag.outputs.value }}
           NOTE: ${{ inputs.note }}
         run: |
-          TITLE="AN7581 $(TZ=Asia/Shanghai date +%Y-%m-%d) - HTTP Recovery"
+          # 标题跟随 tag 型号：w1701k_261201 -> "W1701K <date> - HTTP Recovery"
+          # tag 含 initial（如 w1700k_initial）时 -> "<型号> 初始版本"
+          MODEL=$(printf '%s' "$TAG" | sed -E 's/^([A-Za-z0-9]+)_.*/\1/' | tr '[:lower:]' '[:upper:]')
+          case "$MODEL" in
+            W1701K|W1700K) ;;
+            *) MODEL="AN7581" ;;
+          esac
+          if printf '%s' "$TAG" | grep -qi initial; then
+            TITLE="$MODEL 初始版本"
+          else
+            TITLE="$MODEL $(TZ=Asia/Shanghai date +%Y-%m-%d) - HTTP Recovery"
+          fi
+          echo "Release title: $TITLE"
           sha_1=$(sha256sum out/w1701k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
           sha_0=$(sha256sum out/w1700k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
           cat > release-notes.md <<EOF
