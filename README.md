@@ -9,18 +9,22 @@
 > 但从未在真实 W1700K 设备上验证启动、网口、按键或刷写流程。刷入前请准备串口/TFTP 救砖手段，
 > 并强烈建议先备份整片 SPI-NAND。W1701K 固件已在真机完整验证。
 
+> [!CAUTION]
+> 原厂系统默认 `bootflag=1`，开机直接进入系统、**跳过了 U-Boot chainloader 引导**，
+> 因此需按[上游仓库](https://github.com/YYH2913/http-uboot)的方式先把引导环境变量设置好（见「刷写方式」）。
+
 ## 目标
 
 把基于 U-Boot、带 Web 恢复界面的 bootloader 移植到两款 AN7581 板卡：
 
 | 板卡 | 端口配置 | 状态 |
 | --- | --- | --- |
-| Q Fiber / Gemtek **W1701K** | 双 2.5G LAN 口（EN8811H 内部 PHY 14/15） | 真机实测通过 |
+| Gemtek / Q Fiber **W1701K** | 双 2.5G LAN 口（EN8811H 内部 PHY 14/15） | 真机实测通过 |
 | Gemtek / Q Fiber **W1700K** | **双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）** | **未经实机测试** |
 
 两者同为 Airoha AN7581、512 MiB SPI-NAND，移植完成后具备：
 
-- 开机长按 reset 进入 `http://192.168.255.1` Web 恢复界面，内置 DHCP server，PC 接网线自动获址；
+- Web 恢复界面 `http://192.168.255.1`，内置 DHCP server，PC 接网线自动获址（进入方式依系统而异：第三方 OpenWrt 待 LED 亮起后长按 reset 进入；**原厂 W1701K 需先按 CAUTION 设置好 `bootcmd`，使其默认引导进 chainloader**）；
 - 上传固件写 `ubi:fit`，支持 **UBI 2.0 / 1.5 / 1.0** 三种布局；
 - `/backup.html` 只读备份整片 512 MiB SPI-NAND 数据区或单个 MTD 分区；
 - HTTP 上传 U-Boot chainloader（`/upload/uboot`）；
@@ -56,7 +60,8 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
 | u-boot 恢复网口 | mdio-bus + phy-poll 5..10 | switch 内部 MDIO + phy-poll 14..16 |
 | gsw_port1-4 | 启用（千兆口） | 全部 disabled |
 | pcie1 | 启用（10G） | 空置 |
-| LED | 绿17 蓝19 红29 白20 + LAN 灯 43/44/33/34 | 状态灯 17/19/29/20 + 网口灯在 EN8811H PHY 内部（led@0 绿 / led@1 琥珀，经 MDIO，Linux 驱动） |
+| 状态灯 LED | 绿17 蓝19 红29 白20 | 同左 |
+| 网口 LED | XR1710G：SoC GPIO 43/44（绿）/33/34（黄）；W1700K：改用 SoC GPIO 9/10/27/28 + RTL8261 PHY 内部 led@2/3 | EN8811H PHY 内部（led@0 绿 / led@1 琥珀，经 MDIO，Linux 驱动），非 SoC GPIO |
 | MAC 路径 | gdm4=LAN(eth@4), gdm2=WAN(eth@2) | 同左，兼容 |
 | Zigbee / 蓝牙 / GPS | W1700K 板载 | 本移植不涉及 |
 
@@ -74,7 +79,7 @@ reserved    0x01fe0000  0x00200000  (ro, BMT)
 **共享源码（运行时按 DTB compatible 区分）**
 
 5. **`board/airoha/an7581/an7581_rfb.c`**（**关键**）：`xr1710g_is_compatible()` 同时纳入 `gemtek,w1701k` 与 `gemtek,w1700k`（含 `-ubi` 变体）——该函数控制 UBI 布局探测、factory 同步、运行时 MAC 同步、FDT MAC fixup、recovery 按键检测，不加则对应板 Web 恢复不工作。
-6. **`net/lwip/httpd_recovery.c`**：链路采样 PHY 地址改为运行时按板选择（W1701K `{14,15}` / W1700K `{5,8}`），chainloader 校验文案按板显示；factory 卷保留判定已含两板。Web 恢复其余逻辑沿用上游。
+6. **`net/lwip/httpd_recovery.c`**：链路采样 PHY 地址改为运行时按板选择（W1701K `{14,15}` / W1700K `{5,8}`），chainloader 校验文案按板显示；factory 卷保留判定已含两板；FIT 解析的 `data_pos + data_sz` 边界检查提升为 64 位、防 u32 回绕（审计 S1）。Web 恢复其余逻辑沿用上游。
 7. **`lib/lwip/Makefile` + Web 页面/fsdata**：按 `CONFIG_DEFAULT_DEVICE_TREE` 选择预生成的 fsdata（`fsdata_xr1710g.c` 为 W1701K 品牌、`fsdata_w1700k.c` 为 W1700K 品牌，均为字节等长替换、结构偏移不变）；两版 HTML 源分别在 `htdocs/` 与 `htdocs-w1700k/`。
 
 > U-Boot 的 DTS 通过 `CONFIG_DEFAULT_DEVICE_TREE` 按路径自动查找，`<name>-u-boot.dtsi` 由 `scripts/Makefile.lib` 的 wildcard 规则自动包含，无需改任何 Makefile。
@@ -88,41 +93,41 @@ slot 镜像结构：`slot.bin = 8448 B uImage shim + 裸 FIT`，由 `ci/pack_<bo
 
 ## 刷写方式
 
-分两类：**一级 U-Boot `ECNT>` 命令行刷写**（XMODEM / TFTPD 二选一，把 slot 载到 RAM 后擦写），或**二级 U-Boot HTTP 恢复页刷写**。
+### 刷写准备
 
-### 命令行刷写（XMODEM / TFTPD，二选一）
-
-先把对应的 slot 下载到 RAM `0x81800000`：
-
-- **串口 XMODEM**：断电重启打断进 `ECNT>`，用 `loadx` 经串口把 slot 载入 RAM（无需设 IP）。
-- **TFTPD 网络**：PC 开 tftpd（如 tftp64 / dnsmasq），设备网口与 PC 同网段，在 `ECNT>` 下设 IP 后下载（一级 U-Boot 默认仅 LAN 口可用）：
-
-  ```sh
-  setenv ipaddr 192.168.1.2          # 设备 IP，按你的网段改
-  setenv serverip 192.168.1.100      # tftpd 服务器 IP
-  tftp 0x81800000 w1701k-chainloader-slot.bin   # W1700K 换成 w1700k-chainloader-slot.bin
-  ```
-
-两种方式下载到 RAM 后，都执行同样的擦写、校验与重启：
-
-```sh
-flash erase 0x600000 0x100000
-flash write 0x600000 0x81800000 0x100000
-cmp.b 0x600000 0x81800000 0x100000
-reset
-```
-
-### HTTP 恢复页刷写
-
-开机长按 reset 进入 `http://192.168.255.1`，`POST /upload/uboot` 上传对应 slot，上传后擦写并自动重启。
-
-W1701K 原厂 ECNT 启动命令（已验证可用）：
+刷写前先在一级 U-Boot `ECNT>` 下设置环境变量（原厂/第三方写法相同）：
 
 ```sh
 setenv loadaddr 0x81800000
 setenv fdt_high 0xac000000
 setenv bootcmd 'flash read 0x602100 0x4000000 $loadaddr; bootm'
+saveenv
 ```
+
+### 命令行刷写（XMODEM / TFTPD，二选一）
+
+先把对应的 slot 下载到 RAM `0x81800000`：
+
+- **串口 XMODEM**：断电重启，在 TTL 串口窗口敲回车打断进 `ECNT>`，用 `loadx` 经串口把 slot 载入 RAM（无需设 IP）。
+- **TFTPD 网络**：PC 开 tftpd 并接 W1701K **背面左侧网口**（一级 ECNT 下仅此口可用），在 `ECNT>` 下设 IP 后下载：
+
+  ```sh
+  setenv ipaddr 192.168.1.2        # 按你的网段改
+  setenv serverip 192.168.1.100    # tftpd 服务器地址
+  tftp 0x81800000 w1701k-chainloader-slot.bin   # W1700K 换成 w1700k-chainloader-slot.bin
+  ```
+
+两种方式下载到 RAM 后，都执行同样的擦写与重启：
+
+```sh
+flash erase 0x600000 0x100000
+flash write 0x600000 0x81800000 0x100000
+reset
+```
+
+### HTTP 恢复页刷写
+
+先进入恢复态（第三方系统待 LED 亮起后长按 reset；原厂 W1701K 需先按 CAUTION 设置好 `bootcmd` 使其默认引导进 chainloader），访问 `http://192.168.255.1`，`POST /upload/uboot` 上传对应 slot，上传后擦写并自动重启。
 
 ## 实测验证（仅 W1701K）
 
@@ -148,8 +153,8 @@ Release 提供两块板的可刷镜像与统一校验清单（见仓库 Releases
 
 | 文件 | 说明 | 状态 |
 | --- | --- | --- |
-| `w1701k-chainloader-slot.bin` | W1701K 可刷镜像（uImage shim + FIT），写入 `0x600000` | 真机实测 |
-| `w1700k-chainloader-slot.bin` | W1700K 可刷镜像，写入 `0x600000` | **未实机测试** |
+| `w1701k-chainloader-slot.bin` | W1701K 写入 `0x600000` 的完整 slot | 真机实测 |
+| `w1700k-chainloader-slot.bin` | W1700K 写入 `0x600000` 的完整 slot | **未实机测试** |
 | `SHA256SUMS` | 两板镜像校验清单 | — |
 
 校验：`sha256sum -c SHA256SUMS`。裸 FIT 为 slot 去掉 8448 B shim，不单独提供。
@@ -157,17 +162,15 @@ Release 提供两块板的可刷镜像与统一校验清单（见仓库 Releases
 ## 已知限制
 
 - **W1700K 未经实机测试**：启动、网口、双 10G + 双千兆、按键、刷写流程均未在真实设备验证；仅编译与产物结构层面通过 CI 校验。
-- W1701K 恢复模式**仅一个 2.5G 口可用**（默认 phy14，可用 `recovery_fport=2` 切到 phy15）；Linux 启动后两个 2.5G LAN 口均正常。dual-service 代码在 W1701K 上被 `keep-first-stage-link` gate 成死代码，且该 PHY 未在 U-Boot 侧加载 EN8811H MD32 固件。该 gate 与 OpenWrt 的 WAN/LAN 划分无关（后者由内核 DTS + `02_network` 决定）。
-- W1700K 恢复模式仅一个网口可用（默认 10G LAN/MDIO phy5）；Linux 启动后四个网口（双 10G + 双千兆）均正常。
-- 网口指示灯：W1701K 为 EN8811H PHY 内部 LED（led@0 绿 / led@1 琥珀，经 MDIO，Linux 驱动）；W1700K 为 SoC GPIO 9/10/27/28 + RTL8261 PHY 内部 LED。恢复态用 DTS aliases 状态灯指示。
+- W1701K 一级 ECNT 下**仅背面靠左的网口可用**（phy14 / GDM4 / fport4），这是硬件设定，**U-Boot 侧不可切换**；另一口 phy15 在恢复态无 link，双口实验实测无效、已从源码移除。**接线务必接背面靠左那个口。** Linux 启动后两个 2.5G 口均正常。W1700K 恢复模式同样仅一个口可用（默认 10G LAN / phy5）。
 - `UBI init error -22`、`qdma0 stop timed out` 为非致命提示，不影响恢复功能。
 
 ## 回退
 
 重新刷入对应板的 chainloader 备份即可，方式与「刷写方式」相同：
 
-- **命令行刷写**（XMODEM / TFTPD 二选一）：在一级 U-Boot `ECNT>` 下把备份 slot 载到 RAM `0x81800000`，再 `flash erase` / `flash write` / `cmp.b` 写回 `0x600000`；
-- **HTTP 恢复页**：开机长按 reset 进 `http://192.168.255.1`，`POST /upload/uboot` 上传备份 slot。
+- **命令行刷写**（XMODEM / TFTPD 二选一）：在一级 U-Boot `ECNT>` 下把备份 slot 载到 RAM `0x81800000`，再 `flash erase` / `flash write` 写回 `0x600000`；
+- **HTTP 恢复页**：进入恢复态（第三方系统待 LED 亮起后长按 reset；原厂 W1701K 需先按 CAUTION 设置好 `bootcmd`）后访问 `http://192.168.255.1`，`POST /upload/uboot` 上传备份 slot。
 
 刷 chainloader **不影响** `ubi:fit` 卷与已安装的固件系统。
 
