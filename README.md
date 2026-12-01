@@ -31,7 +31,7 @@
 - U-Boot 命令行、`mtd`/`ubi` 卷操作、环境变量 `saveenv` 可用。
 
 > 上述 Web 恢复能力（上传、备份、布局选择、镜像校验）沿用上游 http-uboot，本仓库只做板级移植；
-> 上游原生功能与用法详见[上游仓库](https://github.com/YYH2913/http-uboot)。
+> 原生功能与用法详见[上游仓库](https://github.com/YYH2913/http-uboot)。
 
 ## 依据
 
