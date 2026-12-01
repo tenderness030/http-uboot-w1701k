@@ -108,12 +108,15 @@ def check_elf_and_payload(args):
 
     if args.board == "w1700k":
         # W1700K/XR1710G 双 10G（1 WAN + 1 LAN）+ 双千兆（均 LAN）：
-        # gdm1 保留 enable，外网经外部 RTL8261 PHY (MDIO 5/8)，
-        # recovery 走 phy-poll 5..10。
+        # 外网经外部 RTL8261 PHY (MDIO 5/8)，switch 走 phy-poll 5..10。
+        # 注意：an7581-u-boot.dtsi 对所有板统一把 gdm1 (ethernet@1, 内部
+        # 10G fixed-link) 设为 disabled，避免 U-Boot 恢复态抢占 eth0；
+        # w1700k.dts 里的 `&gdm1 { status = "okay" }` 只作用于 Linux 内核
+        # DTB，不进 U-Boot DTB。因此 U-Boot DTB 中 gdm1 必须是 disabled。
         gdm1 = node_body("ethernet@1")
-        if not gdm1 or 'status = "okay"' not in gdm1:
-            fail("DTB: gdm1 (10G) 未 enable（W1700K 应为 okay）")
-        ok("DTB: gdm1 okay (10G RTL8261)")
+        if not gdm1 or 'status = "disabled"' not in gdm1:
+            fail("DTB: gdm1 (内部 10G fixed-link) 未禁用（U-Boot 统一 disable）")
+        ok("DTB: gdm1 disabled (U-Boot 恢复态不抢占 eth0)")
         for n in ("ethernet-phy@5", "ethernet-phy@8"):
             body = node_body(n)
             if not body:
