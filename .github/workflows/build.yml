@@ -11,10 +11,6 @@ on:
         description: 'optional build note'
         required: false
         default: ''
-      release_tag:
-        description: 'release tag (default an7581_YYMMDD, Asia/Shanghai)'
-        required: false
-        default: ''
       publish_release:
         description: 'publish a GitHub release with the built assets'
         type: boolean
@@ -194,6 +190,10 @@ jobs:
     needs: build
     if: inputs.publish_release
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [w1701k, w1700k]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -201,32 +201,41 @@ jobs:
           fetch-depth: 0  # 需要完整历史 + tags 以生成更新/修复清单
           fetch-tags: true
 
+      - name: Skip unrequested board (manual dispatch)
+        if: >-
+          inputs.board != '' && inputs.board != 'both' && inputs.board != matrix.board
+        run: echo "SKIP ${{ matrix.board }} (dispatch asked for ${{ inputs.board }})"
+
       - name: Download board artefacts
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
         uses: actions/download-artifact@v4
         with:
           path: dist
 
-      - name: Resolve release tag
-        id: tag
-        run: |
-          TAG="${{ inputs.release_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="an7581_$(TZ=Asia/Shanghai date +%y%m%d)"
-          fi
-          echo "value=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Release tag: $TAG"
-
       - name: Generate changelog from git history
-        id: changelog
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BOARD: ${{ matrix.board }}
         run: |
-          # 从上一个 release tag 到当前提交，自动汇总“更新内容 / 修复项目”
-          PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          if [ -n "$PREV" ]; then
+          # 基准 = 同机型 release 上次发布指向的 commit；首次发布回退到迁移基准
+          # 迁移基准 = 原 w1701k_261201 指向的 commit，避免全历史列出 100+ 条无关提交
+          TAG="$BOARD"
+          MIGRATION_BASE="b8284a60fd"
+          PREV=""
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            PREV=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.target_commitish' 2>/dev/null || true)
+          fi
+          if [ -z "$PREV" ] || ! git cat-file -e "$PREV^{commit}" 2>/dev/null; then
+            PREV="$MIGRATION_BASE"
+          fi
+          if git cat-file -e "$PREV^{commit}" 2>/dev/null; then
             RANGE="$PREV..HEAD"
-            echo "Changelog range: $RANGE (since $PREV)"
+            echo "Changelog range: $RANGE (since last $TAG release / migration base)"
           else
             RANGE="HEAD"
-            echo "Changelog range: full history (no previous tag)"
+            echo "Changelog range: full history (no usable base)"
           fi
           UPDATES=/tmp/changelog-updates.md
           FIXES=/tmp/changelog-fixes.md
@@ -248,35 +257,26 @@ jobs:
           echo "--- 更新内容 ---"; cat "$UPDATES"
           echo "--- 修复项目 ---"; cat "$FIXES"
 
-      - name: Assemble combined release assets
-        run: |
-          mkdir -p out
-          find dist -name '*-chainloader-slot.bin' -exec cp {} out/ \;
-          cat dist/*/SHA256SUMS-* | sort > out/SHA256SUMS
-          ls -l out/
-          cat out/SHA256SUMS
-
-      - name: Publish GitHub release
+      - name: Publish board release (${{ matrix.board }})
+        if: inputs.board == '' || inputs.board == 'both' || inputs.board == matrix.board
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.value }}
+          BOARD: ${{ matrix.board }}
           NOTE: ${{ inputs.note }}
         run: |
-          # 标题跟随 tag 型号：w1701k_261201 -> "W1701K <date> - HTTP Recovery"
-          # tag 含 initial（如 w1700k_initial）时 -> "<型号> 初始版本"
-          MODEL=$(printf '%s' "$TAG" | sed -E 's/^([A-Za-z0-9]+)_.*/\1/' | tr '[:lower:]' '[:upper:]')
-          case "$MODEL" in
-            W1701K|W1700K) ;;
-            *) MODEL="AN7581" ;;
-          esac
-          if printf '%s' "$TAG" | grep -qi initial; then
-            TITLE="$MODEL 初始版本"
+          # 固定 tag = 机型名；同一机型的新版本持续更新同一个 release
+          TAG="$BOARD"
+          TITLE="$(printf '%s' "$BOARD" | tr '[:lower:]' '[:upper:]')"
+          SLOT="out/${BOARD}-chainloader-slot.bin"
+          mkdir -p out
+          cp dist/${BOARD}-http-uboot/${BOARD}-chainloader-slot.bin "$SLOT"
+          cp dist/${BOARD}-http-uboot/SHA256SUMS-${BOARD} out/SHA256SUMS
+          sha=$(sha256sum "$SLOT" | cut -d' ' -f1)
+          if [ "$BOARD" = w1701k ]; then
+            PORT="dual 2.5G LAN"; STATUS="hardware-tested"
           else
-            TITLE="$MODEL $(TZ=Asia/Shanghai date +%Y-%m-%d) - HTTP Recovery"
+            PORT="dual 10G (1 WAN + 1 LAN) + dual GbE LAN"; STATUS="**NOT hardware-tested**"
           fi
-          echo "Release title: $TITLE"
-          sha_1=$(sha256sum out/w1701k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
-          sha_0=$(sha256sum out/w1700k-chainloader-slot.bin 2>/dev/null | cut -d' ' -f1 || true)
           cat > release-notes.md <<EOF
           ## 更新内容 / What's New
 
@@ -288,23 +288,24 @@ jobs:
 
           ---
 
-          ### Images
+          ### Image
 
           | Board | Ports | Image | Status | SHA-256 |
           | --- | --- | --- | --- | --- |
-          | W1701K | dual 2.5G LAN | \`w1701k-chainloader-slot.bin\` | hardware-tested | \`$sha_1\` |
-          | W1700K | dual 10G (1 WAN + 1 LAN) + dual GbE LAN | \`w1700k-chainloader-slot.bin\` | **NOT hardware-tested** | \`$sha_0\` |
-
-          > W1700K build is **NOT hardware-tested** — use at your own risk.
+          | $TITLE | $PORT | \`${BOARD}-chainloader-slot.bin\` | $STATUS | \`$sha\` |
           EOF
+          if [ "$BOARD" = w1700k ]; then
+            printf '\n> W1700K build is **NOT hardware-tested** — use at your own risk.\n' >> release-notes.md
+          fi
           if [ -n "$NOTE" ]; then
             printf '\n> %s\n' "$NOTE" >> release-notes.md
           fi
-          ASSETS=""
-          [ -f out/w1701k-chainloader-slot.bin ] && ASSETS="$ASSETS out/w1701k-chainloader-slot.bin"
-          [ -f out/w1700k-chainloader-slot.bin ] && ASSETS="$ASSETS out/w1700k-chainloader-slot.bin"
-          gh release create "$TAG" $ASSETS out/SHA256SUMS \
-            --target "$GITHUB_SHA" \
-            --title "$TITLE" \
-            --notes-file release-notes.md
-          echo "Published release $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file release-notes.md
+            gh release upload "$TAG" "$SLOT" out/SHA256SUMS --clobber
+            echo "Updated release $TAG (title left unchanged for manual edit)"
+          else
+            gh release create "$TAG" "$SLOT" out/SHA256SUMS \
+              --target "$GITHUB_SHA" --title "$TITLE" --notes-file release-notes.md
+            echo "Created release $TAG"
+          fi
